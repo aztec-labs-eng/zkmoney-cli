@@ -24,13 +24,10 @@ import {
   type WithdrawalExecutor,
   type WithdrawalOptions,
 } from "@obsidion/sdk"
+import { WITHDRAWAL_PHASE_COPY } from "@obsidion/wallet-features/withdraw/withdrawalPhase"
 import {
-  ContactStorage,
   PredicateScreeningService,
-  WITHDRAWAL_PHASE_COPY,
   WITHDRAWAL_TERMINAL_PHASES,
-  WithdrawalStorage,
-  WithdrawalTrackingService,
   createOxideL1Reader,
   deriveBootstrapKey,
   deriveSwapEscrowRecoverySalt,
@@ -40,8 +37,9 @@ import {
   resolveOxideAccountFactory,
   resolveWithdrawalWiring,
   swapWithdrawalAmounts,
-  trackWithdrawalSubmission,
+  toFailure,
   withdrawalAmounts,
+  withdrawalStepper,
   withdrawalRecipients,
   type AddressScreener,
   type Contact,
@@ -54,7 +52,10 @@ import { amount as formatAmount, fail, note, shorten, when } from "../output.ts"
 import type { Runtime } from "./boot.ts"
 import { quoteFasterProof, type FasterProof } from "./fasterProof.ts"
 import { Records } from "./records.ts"
-import { activateNetwork, parseSendAmount, refuseInterrupted, sponsorOrFail } from "./send.ts"
+import { stores } from "./stores.ts"
+import { networkIdOf } from "./sync.ts"
+import { trackSubmission } from "./submission.ts"
+import { parseSendAmount, refuseInterrupted, sponsorOrFail } from "./send.ts"
 import { keysOf, noteSubscribed } from "./sponsor.ts"
 
 export const WITHDRAWAL_KIND = "withdrawal"
@@ -143,10 +144,14 @@ export function withdrawalExecutor(rt: Pick<Runtime, "tuple" | "l1">): Promise<W
 export const withdrawalFee = async (rt: Pick<Runtime, "tuple" | "l1">): Promise<bigint> =>
   (await withdrawalExecutor(rt)).fee
 
-const trackers = new WeakMap<Runtime, Promise<WithdrawalTrackingService>>()
+/** The chain watcher over the store: each `syncOnce` steps every record past submit. */
+export interface WithdrawalTracker {
+  syncOnce(): Promise<void>
+}
 
-/** The chain watcher over the store, armed for every record it holds. Stop it before the process exits. */
-export function withdrawalTracker(rt: Runtime): Promise<WithdrawalTrackingService> {
+const trackers = new WeakMap<Runtime, Promise<WithdrawalTracker>>()
+
+export function withdrawalTracker(rt: Runtime): Promise<WithdrawalTracker> {
   let tracker = trackers.get(rt)
   if (!tracker) {
     tracker = (async () => {
@@ -154,16 +159,21 @@ export function withdrawalTracker(rt: Runtime): Promise<WithdrawalTrackingServic
       const client = rt.l1 as never
       const readerFor = (d: { portal: Hex }) =>
         new L1WithdrawalFinalizationReader(client, { portal: d.portal })
-      const service = WithdrawalTrackingService.get({
-        store: WithdrawalStorage.get(rt.storage),
-        node: rt.node,
-        finalizationReader: readerFor(wiring),
-        deployment: { portal: wiring.portal, l2Token: wiring.l2Token },
-        readerForDeployment: readerFor,
-        swapEscrowReader: new L1SwapEscrowReader(client, { dai: tuplePortal(rt.tuple, "token") }),
-      })
-      await service.resumeAll()
-      return service
+      const { withdrawals, operations } = stores(rt.storage)
+      await withdrawals.ready
+      const pass = withdrawalStepper(
+        withdrawals,
+        {
+          node: rt.node,
+          live: operations.live,
+          finalizationReader: readerFor(wiring),
+          deployment: { portal: wiring.portal, l2Token: wiring.l2Token },
+          readerForDeployment: readerFor,
+          swapEscrowReader: new L1SwapEscrowReader(client, { dai: tuplePortal(rt.tuple, "token") }),
+        },
+        () => Date.now(),
+      )
+      return { syncOnce: pass }
     })()
     trackers.set(rt, tracker)
     tracker.catch(() => trackers.delete(rt))
@@ -180,7 +190,7 @@ export interface WithdrawRecipient {
 const isL1Contact = (c: Contact) => c.addressKind === "ethereum-l1" && !c.l1Wallet?.deletedAt
 
 /** The saved Ethereum contact `to` names. */
-export function matchL1Contact(contacts: Contact[], to: string): Contact | undefined {
+export function matchL1Contact(contacts: readonly Contact[], to: string): Contact | undefined {
   const needle = to.trim().toLowerCase()
   return contacts.find((c) => isL1Contact(c) && c.name.toLowerCase() === needle)
 }
@@ -191,7 +201,7 @@ export async function resolveWithdrawRecipient(
 ): Promise<WithdrawRecipient> {
   const text = to.trim()
   if (isAddress(text)) return { address: getAddress(text) }
-  const contact = matchL1Contact(await ContactStorage.get(rt.storage).getEntries(), text)
+  const contact = matchL1Contact(await stores(rt.storage).contacts.all(), text)
   if (!contact)
     fail(
       `"${to}" is not an Ethereum address or a saved Ethereum contact`,
@@ -374,42 +384,48 @@ export async function runBurn(
   input: {
     operationId: string
     record: Omit<WithdrawalRecord, "localId" | "operationId">
-    burn: (record: WithdrawalRecord) => Promise<BurnResult>
+    /** `onTxHash` goes to the send: it stamps the hash on the record at the submit boundary. */
+    burn: (
+      record: WithdrawalRecord,
+      onTxHash: (txHash: string) => Promise<void>,
+    ) => Promise<BurnResult>
   },
 ): Promise<{ record: WithdrawalRecord; mined: boolean }> {
-  const store = WithdrawalStorage.get(rt.storage)
-  await store.load()
-  const localId = newWithdrawalLocalId()
-  const record = await store.create({ ...input.record, localId, operationId: input.operationId })
-  const submission = trackWithdrawalSubmission(store, localId, input.operationId)
+  const { withdrawals: store } = stores(rt.storage)
+  await store.ready
+  const localId = newWithdrawalLocalId(Date.now())
+  const record = await store.create({
+    ...input.record,
+    localId,
+    operationId: input.operationId,
+    networkId: networkIdOf(rt),
+  })
+  const submission = trackSubmission(async (txHash) => {
+    await store.apply(localId, {
+      type: "patch",
+      fields: { phase: "submitting", l2TxHash: txHash as Hex },
+    })
+  })
   let result: BurnResult
   try {
-    result = await input.burn(record)
+    result = await input.burn(record, submission.onTxHash)
   } catch (err) {
-    const pending = await submission.recover(rt.node)
-    if (pending) {
-      await withdrawalTracker(rt)
-        .then((tracker) => tracker.watch(pending))
-        .catch(() => {})
-      return { record: pending, mined: false }
+    if (await submission.survived(rt.node)) {
+      const pending = await store.get(localId)
+      if (pending) return { record: pending, mined: false }
     }
-    const message = err instanceof Error ? err.message : "Withdrawal failed"
-    await store.patch(localId, { phase: "failed", error: message }).catch(() => {})
+    await store
+      .apply(localId, { type: "patch", fields: { phase: "failed", failure: toFailure(err) } })
+      .catch(() => {})
     throw err
   } finally {
     await submission.stop()
   }
-  let mined: WithdrawalRecord
-  try {
-    mined = await store.markMined(localId, result.txHash, result.blockNumber)
-  } catch {
-    // Mined but not recorded as such: the tracker picks it up from the stamped hash.
-    return { record: store.get(localId) ?? record, mined: true }
-  }
-  await withdrawalTracker(rt)
-    .then((tracker) => tracker.watch(mined))
-    .catch(() => {})
-  return { record: mined, mined: true }
+  const mined = await store
+    .apply(localId, { type: "mined", l2TxHash: result.txHash, blockNumber: result.blockNumber })
+    .catch(() => undefined)
+  // Mined but not recorded as such: the tracker picks it up from the stamped hash.
+  return { record: mined ?? (await store.get(localId)) ?? record, mined: true }
 }
 
 export interface WithdrawInput {
@@ -452,20 +468,18 @@ export async function withdraw(
     "check `zkmoney withdrawals list` for the earlier burn, then use a new key",
   )
   onStage("building")
-  await activateNetwork(rt)
   const asset = parseWithdrawAsset(input.asset ?? rt.config.defaults.withdrawAsset)
   const tokenService = await rt.tokenService()
   const token = await tokenService.fetchTokenInformation()
   const amount = parseSendAmount(input.amount, token.decimals)
   const recipient = await resolveWithdrawRecipient(rt, input.to)
-  const store = WithdrawalStorage.get(rt.storage)
+  const { withdrawals: store } = stores(rt.storage)
   const args = { to: recipient.address, amount: amount.atomic.toString(), asset }
   const known = await records.get<WithdrawalHandle>(WITHDRAWAL_KIND, id)
   if (known?.result) {
     const done = known.result
     const replay = await records.once(WITHDRAWAL_KIND, id, args, async () => done)
-    await store.load()
-    const record = store.get(done.localId)
+    const record = await store.get(done.localId)
     if (!record) fail(`withdrawal "${id}" has no record in the store`)
     return { id, handle: done, record, replayed: replay.replayed }
   }
@@ -528,7 +542,7 @@ export async function withdraw(
         deployment: currentDeployment(rt),
         ...swapRecordFields(swap, quote.swap),
       },
-      burn: () => {
+      burn: (_record, onTxHash) => {
         onStage("proving")
         return tokenService.exitToL1PrivateSponsored(exit.l1Recipient, exit.amount, sponsor, {
           operationId,
@@ -536,6 +550,7 @@ export async function withdraw(
           useRawAmount: true,
           proverTip,
           withdrawal: exit.withdrawal,
+          onTxHash,
         })
       },
     })
@@ -548,8 +563,7 @@ export async function withdraw(
       outcome: mined ? "mined" : "submitted",
     }
   })
-  await store.load()
-  const record = store.get(handle.result.localId)
+  const record = await store.get(handle.result.localId)
   if (!record) fail("the withdrawal record vanished after the burn")
   return { id, handle: handle.result, record, replayed: handle.replayed, faster }
 }
@@ -559,11 +573,10 @@ export async function findWithdrawal(
   rt: Pick<Runtime, "storage">,
   id: string,
 ): Promise<WithdrawalRecord | undefined> {
-  const store = WithdrawalStorage.get(rt.storage)
-  await store.load()
+  const { withdrawals: store } = stores(rt.storage)
   const known = await new Records(rt.storage).get<WithdrawalHandle>(WITHDRAWAL_KIND, id)
-  if (known?.result) return store.get(known.result.localId) ?? undefined
-  return store.get(id) ?? undefined
+  if (known?.result) return store.get(known.result.localId)
+  return store.get(id)
 }
 
 /** The idempotency key each withdrawal was made under, by its store id. */
@@ -577,7 +590,7 @@ export const isTerminal = (record: WithdrawalRecord) => WITHDRAWAL_TERMINAL_PHAS
 export function phaseLabel(record: WithdrawalRecord, now = Date.now()): string {
   const copy = WITHDRAWAL_PHASE_COPY[record.phase]
   const status =
-    record.phase === "submitting" && !record.l2TxHash ? (copy.proving ?? copy.status) : copy.status
+    record.phase === "submitting" && !record.l2TxHash ? copy.proving ?? copy.status : copy.status
   return isWithdrawalDelayed(record, now) ? `${status} (taking longer than usual)` : status
 }
 
@@ -608,8 +621,8 @@ export function withdrawalSummary(
             )}`
           : `${record.swapOutput}, amount set by the swap`
         : amounts.feeKnown
-          ? formatAmount(amounts.netAtomic, DEFAULT_DECIMALS, symbol)
-          : undefined,
+        ? formatAmount(amounts.netAtomic, DEFAULT_DECIMALS, symbol)
+        : undefined,
     ],
     ["To", to],
     ["Escrow", record.swapEscrow ? shorten(record.swapEscrow, opts.full) : undefined],
@@ -619,7 +632,7 @@ export function withdrawalSummary(
       "Swap tx",
       record.swapExecuteTxHash ? shorten(record.swapExecuteTxHash, opts.full) : undefined,
     ],
-    ["Error", record.error],
+    ["Error", record.failure ? record.failure.detail ?? record.failure.code : undefined],
     ["Started", when(record.startTime)],
     ["Ended", record.endTime !== undefined ? when(record.endTime) : undefined],
   ]
@@ -684,15 +697,14 @@ export async function waitForWithdrawal(
   onPhase: (record: WithdrawalRecord) => void,
   intervalMs = 20_000,
 ): Promise<WithdrawalRecord> {
-  const store = WithdrawalStorage.get(rt.storage)
+  const { withdrawals: store } = stores(rt.storage)
   const tracker = await withdrawalTracker(rt)
-  tracker.stop()
-  let record = store.get(localId)
+  let record = await store.get(localId)
   if (!record) fail(`no withdrawal ${localId}`)
   return follow(
     async () => {
       await tracker.syncOnce()
-      record = store.get(localId) ?? record!
+      record = (await store.get(localId)) ?? record!
       return record
     },
     {
@@ -704,8 +716,5 @@ export async function waitForWithdrawal(
   )
 }
 
-/** Stop the watcher's timer so the process can exit. */
-export async function stopTracking(rt: Runtime): Promise<void> {
-  const tracker = trackers.get(rt)
-  if (tracker) (await tracker.catch(() => undefined))?.stop()
-}
+/** The tracker keeps no timer: nothing holds the process open. */
+export async function stopTracking(_rt: Runtime): Promise<void> {}

@@ -6,13 +6,13 @@
  * message the registration sweep emitted, found by scanning the Inbox. Both prove the master
  * secret's bootstrap key, so nothing here needs a stored secret beyond the account itself.
  */
+import { stores } from "./stores.ts"
 import { EthAddress } from "@aztec-labs/aztec.js/addresses"
 import { Fr } from "@aztec-labs/aztec.js/fields"
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address"
 import { concatHex, keccak256, toBytes, toHex, type Address, type Hex } from "viem"
 import { DEFAULT_CONTRACTS, L2_BINDING_MESSAGE_PREFIX } from "@obsidion/core/constants"
 import {
-  NameClaimStore,
   composeWireNameHash,
   createOxideL1Reader,
   deriveBootstrapKey,
@@ -116,7 +116,7 @@ export async function buildClaimSubscribeWitness(
   }
 }
 
-export const nameClaims = (rt: Runtime) => NameClaimStore.get(rt.storage)
+export const nameClaims = (rt: Runtime) => stores(rt.storage).nameClaims
 
 /** Rebuild the claim from the registry's log: the bootstrap key predicts the L1 account it was logged against. */
 export async function recoverNameClaim(
@@ -237,8 +237,8 @@ export class RegistrationPendingError extends Error {
       state.pending === "message"
         ? "the registration has not reached the network yet: no name message from the portal"
         : state.pending === "import"
-          ? "the registration message is on L1 but the rollup has not imported it yet"
-          : "the subscription note is still syncing",
+        ? "the registration message is on L1 but the rollup has not imported it yet"
+        : "the subscription note is still syncing",
     )
     this.name = "RegistrationPendingError"
   }

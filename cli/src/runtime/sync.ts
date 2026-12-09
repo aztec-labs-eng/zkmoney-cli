@@ -1,25 +1,25 @@
 /**
  * The wallet's chain view for the CLI: front-core's `WalletSyncCoordinator` over the file store,
  * which scans the account's own Transfer events, writes verified history rows and the balance at
- * each synced anchor. `balance` and `txs` take one tick; `watch` keeps it running.
+ * each synced anchor. `balance` and `txs` take one pass; `watch` keeps passing.
  */
 import {
-  BalanceStorage,
-  ContactStorage,
-  TransactionStorage,
   WalletSyncCoordinator,
-  WithdrawalStorage,
   balanceScope,
   createTagForwardResolver,
+  loadRecords,
+  operationRows,
   resolveTagViaRegistry,
-  setActiveNetworkId,
   type Contact,
   type ContactsByL2,
   type RegistryTagResolutionOpts,
   type Transaction,
+  type Transfers,
+  type BalanceStore,
 } from "../frontCore.ts"
 import { createWalletSyncSource } from "@obsidion/sdk"
 import type { Runtime } from "./boot.ts"
+import { stores } from "./stores.ts"
 
 export function registryOpts(rt: Runtime): RegistryTagResolutionOpts {
   return {
@@ -32,11 +32,15 @@ export function registryOpts(rt: Runtime): RegistryTagResolutionOpts {
   }
 }
 
-function contactsByL2(contacts: { getEntries(): Promise<Contact[]> }): ContactsByL2 {
+/** The id front-core stamps on records of this network: the wallet's rollup address. */
+export const networkIdOf = (rt: Pick<Runtime, "wallet">): string =>
+  rt.wallet.networkId.toLowerCase()
+
+function contactsByL2(contacts: { all(): Promise<readonly Contact[]> }): ContactsByL2 {
   return {
     async findByL2Address(addr) {
       const needle = addr.toLowerCase()
-      const match = (await contacts.getEntries()).find(
+      const match = (await contacts.all()).find(
         (e) =>
           e.tag &&
           (e.addressKind ?? "aztec-l2") === "aztec-l2" &&
@@ -49,11 +53,12 @@ function contactsByL2(contacts: { getEntries(): Promise<Contact[]> }): ContactsB
 
 export interface SyncHandle {
   coordinator: WalletSyncCoordinator
-  transactions: TransactionStorage
-  balances: BalanceStorage
+  transactions: Transfers
+  balances: BalanceStore
   scope: string
   token: { address: string; symbol: string; decimals: number }
   readBalance(): Promise<bigint | undefined>
+  /** Every row: the chain's, then this device's own transfers. */
   list(): Promise<Transaction[]>
   tick(): Promise<void>
   stop(): void
@@ -63,13 +68,13 @@ export async function openSync(rt: Runtime): Promise<SyncHandle> {
   const { account } = await rt.account()
   const tokenService = await rt.tokenService()
   const token = await tokenService.fetchTokenInformation()
-  const networkId = `${rt.network}:${(await rt.node.getNodeInfo()).rollupVersion}`
-  setActiveNetworkId(networkId)
-  const transactions = TransactionStorage.get(rt.storage)
-  const balances = BalanceStorage.get(rt.storage)
+  const networkId = networkIdOf(rt)
+  const { transfers, balances, contacts, operations } = stores(rt.storage)
   const scope = balanceScope(rt.network, account.getCompleteAddress().toString())
   const tag = (await rt.account()).unlocked.file.identity?.tag
   const coordinator = new WalletSyncCoordinator({
+    now: () => Date.now(),
+    db: rt.storage.db(),
     source: createWalletSyncSource({
       readBalances: async () => ({
         balances: { [token.address]: await tokenService.readBalanceAssumingSynced() },
@@ -83,37 +88,39 @@ export async function openSync(rt: Runtime): Promise<SyncHandle> {
       tokenAddress: token.address,
       accountAddress: account.getAddress().toString(),
     }),
-    storage: rt.storage,
-    transactionStore: transactions,
+    transactionStore: transfers,
+    operations,
     tags: createTagForwardResolver((t) => resolveTagViaRegistry(t, registryOpts(rt))),
-    contacts: contactsByL2(ContactStorage.get(rt.storage)),
+    contacts: contactsByL2(contacts),
     token: { address: token.address, symbol: token.symbol, decimals: token.decimals },
     balance: { store: balances, scope, tokenAddress: token.address },
-    transactions,
-    withdrawals: WithdrawalStorage.get(rt.storage),
+    transactions: transfers.view,
   })
   const context = {
     accountAddress: account.getAddress().toString(),
     accountTag: tag ?? account.getAddress().toString(),
     networkId,
   }
-  let started = false
+  const stop = new AbortController()
   return {
     coordinator,
-    transactions,
+    transactions: transfers,
     balances,
     scope,
     token,
-    readBalance: () => balances.getBalance(scope, token.address),
-    list: () => transactions.getTransactions(),
-    async tick() {
-      if (!started) {
-        started = true
-        await coordinator.start(context)
-      } else {
-        await coordinator.tickNow()
-      }
+    async readBalance() {
+      const entries = await loadRecords(balances.view)
+      const needle = token.address.toLowerCase()
+      return entries.find((e) => e.scope === scope && e.token.toLowerCase() === needle)?.atomic
     },
-    stop: () => coordinator.stop(),
+    async list() {
+      await operations.ready
+      const own = operationRows(operations.view.get()).records
+      return [...(await transfers.all()), ...own].sort((a, b) => b.timestamp - a.timestamp)
+    },
+    async tick() {
+      await coordinator.pass(context, { full: true, signal: stop.signal })
+    },
+    stop: () => stop.abort(),
   }
 }

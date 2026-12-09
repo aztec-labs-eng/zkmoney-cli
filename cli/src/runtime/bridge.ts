@@ -20,11 +20,8 @@ import {
   nextOperationId,
   readExecutorSubsidy,
 } from "@obsidion/sdk"
-import {
-  PlainWithdrawalSubsidyAbi,
-  encodeEscrowRecoverERC20,
-  findEscrowExecutionTx,
-} from "@oxide/l1-contracts"
+import { RoutedPriceOracle } from "@obsidion/app-client/price_oracle/routed_price_oracle.js"
+import { encodeEscrowRecoverERC20, findEscrowExecutionTx } from "@obsidion/l1-contracts/escrow.js"
 import {
   ACROSS_INPUT_TOKEN_DECIMALS,
   AcrossBridgeEscrowFactoryAbi,
@@ -32,7 +29,7 @@ import {
   predictAcrossBridgeEscrowAddress,
   predictAcrossBridgeEscrowAddressLocally,
   type AcrossBridgeEscrowArgs,
-} from "@oxide/l1-contracts/across_bridge_on_withdraw.js"
+} from "@obsidion/l1-contracts/across_bridge_on_withdraw.js"
 import {
   CCTPBridgeEscrowFactoryAbi,
   CctpFinality,
@@ -40,14 +37,14 @@ import {
   predictCctpBridgeEscrowAddress,
   predictCctpBridgeEscrowAddressLocally,
   type CctpBridgeEscrowArgs,
-} from "@oxide/l1-contracts/cctp_bridge_on_withdraw.js"
-import { THREE_POOL_SWAP_MAX_SLIPPAGE_BPS } from "@oxide/l1-contracts/deposit_tokens.js"
-import { quoteL1Operation } from "@oxide/oxide-client/l1_operation_quote.js"
+} from "@obsidion/l1-contracts/cctp_bridge_on_withdraw.js"
+import { THREE_POOL_SWAP_MAX_SLIPPAGE_BPS } from "@obsidion/l1-contracts/deposit_tokens.js"
+import { quoteL1Operation } from "@obsidion/app-client/l1_operation_quote.js"
 import {
   fetchAcrossDepositStatus,
   fetchAcrossFees,
   type AcrossFees,
-} from "@oxide/oxide-client/withdraw_escrows/across_api.js"
+} from "@obsidion/app-client/withdraw_escrows/across_api.js"
 import {
   ACROSS_EVM_DESTINATIONS,
   acrossEvmDestination,
@@ -55,12 +52,12 @@ import {
   quoteAcrossBridge,
   type AcrossBridgeQuoteArgs,
   type AcrossBridgeRoute,
-} from "@oxide/oxide-client/withdraw_escrows/across_bridge.js"
+} from "@obsidion/app-client/withdraw_escrows/across_bridge.js"
 import {
   fetchCctpFees,
   fetchCctpMessages,
   type CctpFee,
-} from "@oxide/oxide-client/withdraw_escrows/cctp_api.js"
+} from "@obsidion/app-client/withdraw_escrows/cctp_api.js"
 import {
   CCTP_FORWARDING_EVM_DOMAINS,
   buildCctpBridgeOnWithdraw,
@@ -68,14 +65,14 @@ import {
   hyperCoreDestination,
   quoteCctpBridge,
   type CctpBridgeDestination,
-} from "@oxide/oxide-client/withdraw_escrows/cctp_bridge.js"
+} from "@obsidion/app-client/withdraw_escrows/cctp_bridge.js"
 import {
   checkedEscrowFunding,
   swappedAtFloor,
   swappedAtPeg,
   type EscrowFundingArgs,
-} from "@oxide/oxide-client/withdraw_escrows/escrow_withdrawal.js"
-import { deriveRecoveryCommitment } from "@oxide/oxide-lib/sipa_recovery.js"
+} from "@obsidion/app-client/withdraw_escrows/escrow_withdrawal.js"
+import { deriveRecoveryCommitment } from "@obsidion/l1-contracts/sipa_recovery_commitment.js"
 import {
   encodeFunctionData,
   erc20Abi,
@@ -90,7 +87,6 @@ import {
   type Hex,
 } from "viem"
 import {
-  WithdrawalStorage,
   deriveSwapEscrowRecoverySalt,
   withdrawalAmounts,
   type WithdrawalRecord,
@@ -100,7 +96,8 @@ import type { ReadOnlyRuntime, Runtime } from "./boot.ts"
 import { l1Sender, recoverEscrowTokens, recoveryAccountOf } from "./escrow.ts"
 import { minutes, quoteFasterProof, type FasterProof } from "./fasterProof.ts"
 import { Records, type OperationRecord } from "./records.ts"
-import { activateNetwork, parseSendAmount, refuseInterrupted, sponsorOrFail } from "./send.ts"
+import { stores } from "./stores.ts"
+import { parseSendAmount, refuseInterrupted, sponsorOrFail } from "./send.ts"
 import { noteSubscribed } from "./sponsor.ts"
 import {
   currentDeployment,
@@ -274,7 +271,10 @@ const daiAbi = [
 /** A bridge's escrow factory: a setting, else the manifest's, checked to escrow this deployment's DAI. */
 async function bridgeFactory(rt: ReadOnlyRuntime, bridge: Bridge): Promise<Address> {
   const { field } = ESCROWS[bridge]
-  const named = rt.config.bridgeEscrowFactories[bridge]?.value ?? (await manifestEntry(rt))[field]
+  const named =
+    rt.config.bridgeEscrowFactories[bridge]?.value ??
+    (bridge === "across" ? rt.tuple.acrossBridgeEscrowFactory : undefined) ??
+    (await manifestEntry(rt))[field]
   if (named === undefined)
     fail(
       `the ${rt.network} manifest names no ${BRIDGE_NAMES[bridge]} escrow factory`,
@@ -312,16 +312,10 @@ async function quoteRunTip(
     findBalanceOfSlot(rt.l1 as never, dai),
     withdrawalExecutor(rt),
   ])
-  // The executor's subsidy prices releases off the feed the relayer quotes with.
-  const ethUsdFeed = await rt.l1.readContract({
-    address: await readExecutorSubsidy(rt.l1, executor.address),
-    abi: PlainWithdrawalSubsidyAbi,
-    functionName: "PRICE_FEED",
-  })
   const quote = await quoteL1Operation(rt.l1 as never, {
     executor: tuplePortal(rt.tuple, "operationExecutor"),
     sender: SIMULATION_SENDER,
-    ethUsdFeed: ethUsdFeed as Address,
+    priceOracle: new RoutedPriceOracle(rt.l1 as never, BigInt(rt.config.l1ChainId)),
     payout: SIMULATION_TIP,
     operation: { target: run.factory, calldata: run.calldata, payoutToken: dai },
     stateOverrides: [
@@ -598,6 +592,15 @@ const proofRefusal = (err: unknown) =>
     : firstLine(err)
 
 /** Prices a bridge as `bridge` does, from reads alone: it unlocks, signs and writes nothing. */
+/**
+ * The routes `bridge` sends through: Across where it reaches, since only an Across burn names its
+ * escrow in a memo the wallet reads back. A route named with `--via` stands.
+ */
+export function sendableRoutes(routes: BridgeRoute[]): BridgeRoute[] {
+  const across = routes.filter((route) => route.bridge === "across")
+  return across.length ? across : routes
+}
+
 export async function quoteBridgeTransfer(
   rt: ReadOnlyRuntime,
   input: BridgeQuoteInput,
@@ -621,7 +624,7 @@ export async function quoteBridgeTransfer(
     ),
   ])
   if (!estimate.proof && input.faster) throw estimate.error
-  const quote = await quoteBridge(rt, routes, {
+  const quote = await quoteBridge(rt, sendableRoutes(routes), {
     amount,
     proverTip: input.faster && estimate.proof ? estimate.proof.proverTip : 0n,
     withdrawalFee: fee,
@@ -792,7 +795,6 @@ export async function bridge(
   const via = input.via ? parseBridge(input.via) : undefined
   const routes = routesTo(chain, input.asset ? parseBridgeAsset(input.asset) : undefined, via)
   onStage("building")
-  await activateNetwork(rt)
   const tokenService = await rt.tokenService()
   const token = await tokenService.fetchTokenInformation()
   const amount = parseSendAmount(input.amount, token.decimals)
@@ -824,7 +826,7 @@ export async function bridge(
   const faster = input.faster ? await quoteFasterProof(rt) : undefined
   const proverTip = faster?.proverTip ?? 0n
   const fee = await withdrawalFee(rt)
-  const quote = await quoteBridge(rt, routes, {
+  const quote = await quoteBridge(rt, sendableRoutes(routes), {
     amount: amount.atomic,
     proverTip,
     withdrawalFee: fee,
@@ -839,6 +841,13 @@ export async function bridge(
         token.symbol,
       )}`,
     )
+  // A burn names its escrow in its memo so a restore can rebuild it; the wallet's memo has no CCTP form.
+  if (!quote.across)
+    fail(
+      `${BRIDGE_NAMES[quote.route.bridge]} bridge-outs are not supported by this wallet release`,
+      "send it through Across: `--via across`",
+    )
+  const across = quote.across
   const handle = await records.once<BridgeTransfer>(BRIDGE_KIND, id, args, async () => {
     const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag)
     const nonce = Fr.random().toString() as Hex
@@ -908,7 +917,7 @@ export async function bridge(
         startTime: Date.now(),
         deployment: currentDeployment(rt),
       },
-      burn: () => {
+      burn: (_record, onTxHash) => {
         onStage("proving")
         return tokenService.exitToL1PrivateSponsored(
           built.escrow,
@@ -919,6 +928,7 @@ export async function bridge(
             userAccount: account,
             useRawAmount: true,
             proverTip,
+            onTxHash,
             withdrawal: {
               tuple: rt.tuple,
               l1: rt.l1,
@@ -927,6 +937,20 @@ export async function bridge(
                 userPayload,
                 l1Operation: built.l1Operation,
                 withdrawalFee: fee,
+                memo: {
+                  bridge: {
+                    provider: "across",
+                    chainId: Number(across.destinationChainId),
+                    token: quote.route.asset,
+                    recipient: recipient.address,
+                    factory: quote.factory,
+                    fee: quote.bridgeFee,
+                    minReceived: quote.minReceived,
+                    recoveryCommitment: built.escrowArgs.recoveryCommitment as Hex,
+                    relayerTip: quote.escrowTip,
+                    nonce,
+                  },
+                },
               },
             },
           },
@@ -1019,14 +1043,16 @@ type StoredTransfer = OperationRecord<BridgeTransfer> & { result: BridgeTransfer
 
 /** The withdrawal store, after one pass of the tracker when `sync` is set and a burn is still in flight. */
 async function withdrawals(rt: Runtime, transfers: BridgeTransfer[], sync: boolean) {
-  const store = WithdrawalStorage.get(rt.storage)
-  await store.load()
+  const store = stores(rt.storage).withdrawals
+  const byId = async () => new Map((await store.all()).map((r) => [r.localId.toLowerCase(), r]))
+  const held = await byId()
   const inFlight = transfers.some((transfer) => {
-    const record = store.get(transfer.withdrawalLocalId)
+    const record = held.get(transfer.withdrawalLocalId.toLowerCase())
     return record && !isTerminal(record)
   })
   if (sync && inFlight) await (await withdrawalTracker(rt)).syncOnce()
-  return store
+  const records = sync && inFlight ? await byId() : held
+  return { get: (localId: string) => records.get(localId.toLowerCase()) }
 }
 
 async function settleView(
@@ -1114,7 +1140,12 @@ export function bridgeState(view: BridgeView, now = Date.now()): BridgeState {
     }
   if (!record) return { label: "burn not recorded", settled: true }
   if (record.phase === "failed")
-    return { label: `the burn failed${record.error ? `: ${record.error}` : ""}`, settled: true }
+    return {
+      label: `the burn failed${
+        record.failure ? `: ${record.failure.detail ?? record.failure.code}` : ""
+      }`,
+      settled: true,
+    }
   if (!isTerminal(record)) return { label: phaseLabel(record, now), settled: false }
   const late = now - (record.endTime ?? record.startTime) > RUN_EXPECTED_MS
   return {
@@ -1182,8 +1213,6 @@ export async function waitForBridge(
   onChange: (view: BridgeView) => void,
   intervalMs = 20_000,
 ): Promise<BridgeView> {
-  const tracker = await withdrawalTracker(rt)
-  tracker.stop()
   return follow(
     async () => {
       const view = await bridgeView(rt, id)

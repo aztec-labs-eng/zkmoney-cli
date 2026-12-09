@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { parseUnits } from "viem"
 import { Network } from "@obsidion/core/constants"
-import type { SIPADepositRecord } from "../src/frontCore.ts"
+import type { SipaDeposit } from "../src/frontCore.ts"
 import {
   depositPhaseLabel,
   fundingTokenNamed,
@@ -68,7 +68,7 @@ describe("requestWindowError", () => {
   })
 })
 
-const record = (over: Partial<SIPADepositRecord>): SIPADepositRecord => ({
+const record = (over: Partial<SipaDeposit>): SipaDeposit => ({
   sipaAddress: "0x0000000000000000000000000000000000000001",
   recipientL2Address: "0x1",
   messageSecret: "0x2",

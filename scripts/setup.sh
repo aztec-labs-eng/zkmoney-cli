@@ -9,7 +9,7 @@
 set -eu
 
 PUBLIC_REPO=https://github.com/aztec-labs-eng/zkmoney-public.git
-PUBLIC_COMMIT=68757c8d0a3aee53a3f8674c89664a33d9e86efc
+PUBLIC_COMMIT=93b1d93701a9b1a60fae504fad536b680809654e
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 

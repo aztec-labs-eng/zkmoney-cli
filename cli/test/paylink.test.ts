@@ -1,6 +1,6 @@
 import { Fr } from "@aztec-labs/aztec.js/fields"
 import { DEFAULT_CONTRACTS, PAYLINK_CANCEL_MARGIN_SECONDS } from "@obsidion/core/constants"
-import type { PaylinkTransaction } from "../src/frontCore.ts"
+import type { PaylinkRecord } from "../src/frontCore.ts"
 import { encodePaylinkInline } from "@obsidion/sdk"
 import { describe, expect, it } from "vitest"
 import {
@@ -49,12 +49,11 @@ describe("parseLink", () => {
 
 describe("creatorAction", () => {
   const now = 1_000_000
-  const row: PaylinkTransaction = {
-    action: "Pay To Email",
-    emailPaymentAction: "Pay To Email",
+  const row: PaylinkRecord = {
+    id: "0x0",
+    amountAtomic: 1n,
     flavor: "direct",
     timestamp: 0,
-    status: "success",
     txHash: "0x1",
     paylink: "https://wallet.zk.money/link#x",
     fallbackSecret: "0x2",
@@ -78,6 +77,6 @@ describe("creatorAction", () => {
 
   it("offers nothing without the refund material", () => {
     expect(creatorAction({ ...row, paylink: undefined }, now, "awaitingClaim")).toBeUndefined()
-    expect(creatorAction({ ...row, status: "failed" }, now, "awaitingClaim")).toBeUndefined()
+    expect(creatorAction(row, now, "awaitingClaim", "failed")).toBeUndefined()
   })
 })

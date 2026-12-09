@@ -5,22 +5,15 @@
  */
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address"
 import { TxHash, TxStatus } from "@aztec-labs/stdlib/tx"
-import { QueueStatus } from "@obsidion/core/constants"
 import {
-  ContactStorage,
-  TransactionStorage,
-  getActiveNetworkId,
   isRevertedInclusion,
   normalizeAmountInput,
   normalizeTag,
   parseEscrowAmount,
   resolveTagViaRegistry,
-  setActiveNetworkId,
-  trackSubmission,
   validateAddress,
   validateAmount,
   type Contact,
-  type Transaction,
 } from "../frontCore.ts"
 import { nextOperationId, type ClaimSponsorContext } from "@obsidion/sdk"
 import { amount as formatAmount, fail } from "../output.ts"
@@ -32,18 +25,11 @@ import {
   claimSponsorContext,
   noteSubscribed,
 } from "./sponsor.ts"
+import { stores } from "./stores.ts"
+import { trackSubmission } from "./submission.ts"
 import { registryOpts } from "./sync.ts"
 
 export const PAYMENT_KIND = "payment"
-
-/**
- * Stamp every row this process writes with its network, the way the sync does, so the sync's
- * reorg pass settles them later. Same id format as `openSync`.
- */
-export async function activateNetwork(rt: Pick<Runtime, "network" | "node">): Promise<void> {
-  if (getActiveNetworkId()) return
-  setActiveNetworkId(`${rt.network}:${(await rt.node.getNodeInfo()).rollupVersion}`)
-}
 
 export type SendStage = "resolving" | "proving" | "submitting"
 
@@ -87,7 +73,7 @@ const isL2Address = (text: string) => /^0x[0-9a-fA-F]{64}$/.test(text) && valida
 const isL2Contact = (c: Contact) => (c.addressKind ?? "aztec-l2") === "aztec-l2"
 
 /** The saved L2 contact `to` names, by name or by tag. */
-export function matchContact(contacts: Contact[], to: string): Contact | undefined {
+export function matchContact(contacts: readonly Contact[], to: string): Contact | undefined {
   const needle = to.trim().toLowerCase()
   const tag = normalizeTag(to)
   return contacts.find(
@@ -102,7 +88,7 @@ export function matchContact(contacts: Contact[], to: string): Contact | undefin
 export async function resolveRecipient(rt: Runtime, to: string): Promise<Recipient> {
   const text = to.trim()
   if (isL2Address(text)) return { l2Address: text, label: text }
-  const contact = matchContact(await ContactStorage.get(rt.storage).getEntries(), text)
+  const contact = matchContact(await stores(rt.storage).contacts.all(), text)
   const tag = contact?.tag ?? normalizeTag(text)
   if (!tag) {
     if (contact) return { l2Address: contact.address, label: contact.name, contact: contact.name }
@@ -195,7 +181,6 @@ export async function sendPayment(
     "check `zkmoney txs` for the earlier send, then use a new key",
   )
   onStage("resolving")
-  await activateNetwork(rt)
   const tokenService = await rt.tokenService()
   const token = await tokenService.fetchTokenInformation()
   assertSendAsset(rt.network, input.asset, token.symbol)
@@ -231,37 +216,35 @@ export async function sendPayment(
       const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag)
       const resolveSpendMetadata = await account.makeSpendMetadataResolver()
       const operationId = nextOperationId("send")
-      const store = TransactionStorage.get(rt.storage)
-      const patch = (update: (tx: Transaction) => void) =>
-        store.updateTransaction((tx) => tx.queueId === operationId, update)
-      await store.addTokenTransaction(
-        "send",
-        {
-          address: token.address,
-          name: token.name,
-          symbol: token.symbol,
-          decimals: token.decimals,
-          logo: "",
-          price: 1,
-          amount: Number(amount.text),
-        },
-        "pending",
-        undefined,
-        recipient.l2Address,
+      const { operations } = stores(rt.storage)
+      await operations.begin({
         operationId,
-        undefined,
-        memo,
-        recipient.tag,
-      )
-      // A missing row saved nothing, so it must not read as saved.
-      const submission = trackSubmission(operationId, async (txHash) => {
-        const saved = await patch((tx) => {
-          tx.txHash = txHash
-          tx.detailedStatus = QueueStatus.MINING
-        })
-        if (!saved) throw new Error("send row missing")
+        flow: "send",
+        summary: `${amount.text} ${token.symbol} to ${recipient.label}`,
+        kind: "send",
+        payload: {
+          networkId: rt.wallet.networkId.toLowerCase(),
+          token: {
+            address: token.address,
+            name: token.name,
+            symbol: token.symbol,
+            decimals: token.decimals,
+            logo: "",
+            price: 1,
+            amount: Number(amount.text),
+          },
+          amountAtomic: amount.atomic.toString(),
+          to: recipient.l2Address,
+          ...(recipient.tag ? { toTag: recipient.tag } : {}),
+          ...(memo ? { memo } : {}),
+        },
+      })
+      // The operation is the send's record: one that did not save the hash sends nothing.
+      const submission = trackSubmission(async (txHash) => {
+        await operations.apply(operationId, { type: "sent", txHash })
       })
       onStage("proving")
+      await operations.apply(operationId, { type: "proving", at: Date.now() })
       let sent: { txHash: string; blockNumber: number }
       try {
         sent = await tokenService.sendTokenSponsored(
@@ -276,28 +259,23 @@ export async function sendPayment(
             senderTag: unlocked.file.identity?.tag,
             recipientTag: recipient.tag,
             memo,
+            onTxHash: submission.onTxHash,
           },
         )
       } catch (err) {
-        // Past the submit boundary the row stays at MINING for the chain to settle.
+        // Past the submit boundary the operation stays sent for the chain to settle.
         const inFlight = await submission.survived(rt.node)
         if (inFlight) return { ...base, operationId, txHash: inFlight, outcome: "submitted" }
-        await patch((tx) => {
-          tx.status = "failed"
-          tx.detailedStatus = QueueStatus.FAILED
-          tx.error = err instanceof Error ? err.message : String(err)
-        }).catch(() => {})
+        await operations.apply(operationId, { type: "failed", at: Date.now() }).catch(() => {})
         throw err
       } finally {
         await submission.stop()
       }
       if (sponsor.subscribe) noteSubscribed(account, sponsor)
       onStage("submitting")
-      await patch((tx) => {
-        tx.status = "success"
-        tx.txHash = sent.txHash
-        tx.detailedStatus = QueueStatus.SUCCESS
-      }).catch(() => {})
+      await operations
+        .apply(operationId, { type: "settled", at: Date.now(), txHash: sent.txHash })
+        .catch(() => {})
       return {
         ...base,
         operationId,

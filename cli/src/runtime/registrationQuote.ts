@@ -87,7 +87,7 @@ export const registrationKind = (reduced: boolean | undefined): RegistrationKind
  * fee the address committed to. Another schedule cannot register that address.
  */
 export function scheduleForRecord(
-  record: Pick<PendingRegistrationRecord, "fee">,
+  record: { fee?: string },
   terms: RegistrationTerms | undefined,
   chain: RegistrationSchedule,
 ): RegistrationSchedule | undefined {
@@ -153,6 +153,8 @@ export function phaseLabel(phase: PendingRegistrationPhase): string {
       return "lost: the name went to another account"
     case "failed_terminal":
       return "abandoned"
+    case "replaced":
+      return "replaced by a newer registration address"
   }
 }
 
@@ -244,16 +246,16 @@ export function renderStatus(view: StatusView): string {
     view.swept && held === 0n
       ? "swept into the balance"
       : view.floor === undefined || held === 0n
-        ? fundingSummary(view.balances)
-        : `${fundingSummary(view.balances)}  (${
-            held >= view.floor ? "covers the floor" : "below the floor"
-          })`
+      ? fundingSummary(view.balances)
+      : `${fundingSummary(view.balances)}  (${
+          held >= view.floor ? "covers the floor" : "below the floor"
+        })`
   const registry =
     view.registered === null
       ? "names another account"
       : view.registered
-        ? `registered as @${view.tag}`
-        : "not yet"
+      ? `registered as @${view.tag}`
+      : "not yet"
   return fields([
     ["Tag", `@${view.tag}`],
     ["Phase", phaseLabel(view.phase)],

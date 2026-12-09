@@ -7,7 +7,7 @@ import { WITHDRAW_RELAYER_TIP } from "@obsidion/core/constants"
 import {
   swappedAtFloor,
   swappedAtPeg,
-} from "@oxide/oxide-client/withdraw_escrows/escrow_withdrawal.js"
+} from "@obsidion/app-client/withdraw_escrows/escrow_withdrawal.js"
 import type { Address } from "viem"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { unlockAccount } from "../src/keystore/keystore.ts"
@@ -39,19 +39,19 @@ const network = vi.hoisted(() => ({
   proverTip: 0n,
 }))
 
-vi.mock("@oxide/oxide-client/withdraw_escrows/across_api.js", async (importOriginal) => ({
+vi.mock("@obsidion/app-client/withdraw_escrows/across_api.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   fetchAcrossFees: async () => network.across,
 }))
-vi.mock("@oxide/oxide-client/withdraw_escrows/cctp_api.js", async (importOriginal) => ({
+vi.mock("@obsidion/app-client/withdraw_escrows/cctp_api.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   fetchCctpFees: async () => network.cctp,
 }))
-vi.mock("@oxide/oxide-client/withdraw_escrows/hypercore_api.js", async (importOriginal) => ({
+vi.mock("@obsidion/app-client/withdraw_escrows/hypercore_api.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   fetchHyperCoreAccountExists: async () => network.hyperCoreAccountExists,
 }))
-vi.mock("@oxide/oxide-client/l1_operation_quote.js", async (importOriginal) => ({
+vi.mock("@obsidion/app-client/l1_operation_quote.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   quoteL1Operation: async () => ({ minPayout: network.runFloor }),
 }))

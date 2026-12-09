@@ -1,7 +1,7 @@
 import { Command } from "commander"
 import { parseUnits } from "viem"
 import { DEFAULT_DECIMALS } from "@obsidion/core/constants"
-import { PAYLINK_STATUS_LABEL } from "../frontCore.ts"
+import paylinkRowCopy from "@obsidion/wallet-features/paylink/paylinkRow.copy"
 import { amount, fields, note, print, shorten } from "../output.ts"
 import { boot, type Runtime } from "../runtime/boot.ts"
 import {
@@ -87,8 +87,8 @@ export function paylinkCommand(): Command {
                 record.voucher === undefined
                   ? undefined
                   : record.voucher
-                    ? "yes, a claimer without a tag can claim it"
-                    : "no, the claimer needs a registered tag",
+                  ? "yes, a claimer without a tag can claim it"
+                  : "no, the claimer needs a registered tag",
               ],
               ["Funding tx", record.txHash ? shorten(record.txHash, opts.full) : undefined],
             ]),
@@ -107,14 +107,14 @@ export function paylinkCommand(): Command {
         const view = await viewPaylink(rt, text)
         const creator = view.creator
         const status = creator
-          ? PAYLINK_STATUS_LABEL[creator.status].toLowerCase()
+          ? paylinkRowCopy.state[creator.status].toLowerCase()
           : view.spent
-            ? "claimed or cancelled"
-            : view.note && view.chainNow > view.note.claimableUntil
-              ? "expired"
-              : view.note && view.chainNow < view.note.claimableFrom
-                ? `unclaimed, opens in ${view.note.claimableFrom - view.chainNow}s`
-                : "unclaimed"
+          ? "claimed or cancelled"
+          : view.note && view.chainNow > view.note.claimableUntil
+          ? "expired"
+          : view.note && view.chainNow < view.note.claimableFrom
+          ? `unclaimed, opens in ${view.note.claimableFrom - view.chainNow}s`
+          : "unclaimed"
         print(
           fields([
             ["Link", view.url],
@@ -124,12 +124,12 @@ export function paylinkCommand(): Command {
               view.note
                 ? amount(view.note.amount, DEFAULT_DECIMALS, creator?.row.token?.symbol ?? "DAI")
                 : creator?.row.token
-                  ? amount(
-                      parseUnits(String(creator.row.token.amount), creator.row.token.decimals),
-                      creator.row.token.decimals,
-                      creator.row.token.symbol,
-                    )
-                  : undefined,
+                ? amount(
+                    parseUnits(String(creator.row.token.amount), creator.row.token.decimals),
+                    creator.row.token.decimals,
+                    creator.row.token.symbol,
+                  )
+                : undefined,
             ],
             ["Memo", view.memo ?? creator?.row.memo],
             [
@@ -137,8 +137,8 @@ export function paylinkCommand(): Command {
               view.note
                 ? untilLine(view.note.claimableUntil, view.chainNow)
                 : creator?.row.untilClaimable
-                  ? untilLine(creator.row.untilClaimable, view.chainNow)
-                  : undefined,
+                ? untilLine(creator.row.untilClaimable, view.chainNow)
+                : undefined,
             ],
             ["Funding tx", view.fundingTxHash ? shorten(view.fundingTxHash, opts.full) : undefined],
             [
@@ -151,8 +151,8 @@ export function paylinkCommand(): Command {
               creator?.action === "cancel"
                 ? "cancel it: `zkmoney paylink cancel <id>`"
                 : creator?.action === "reclaim"
-                  ? "reclaim the funds: `zkmoney paylink cancel <id>`"
-                  : undefined,
+                ? "reclaim the funds: `zkmoney paylink cancel <id>`"
+                : undefined,
             ],
           ]),
         )

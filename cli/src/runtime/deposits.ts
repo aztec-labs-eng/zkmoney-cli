@@ -4,15 +4,16 @@
  * recipient-side discovery and claim that turn each sweep into balance. The address is derived here,
  * not asked of the resolver: its salts come from the wallet's own keys, and the broadcast tells the
  * relayer it exists. A first-ever broadcast folds the rail's deferred subscription into the same
- * tx. Records live in front-core's `SIPADepositStore` over the file store, so the activity feed
+ * tx. Records live in front-core's SIPA deposit store over the file store, so the activity feed
  * reads them too.
  */
+import { isLoggingEnabled, setLoggingEnabled } from "../logging.ts"
 import { randomUUID } from "node:crypto"
 import { NO_FROM } from "@aztec-labs/aztec.js/account"
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address"
 import { TxHash } from "@aztec-labs/stdlib/tx"
-import { erc20Abi, formatUnits, type Address, type Hex } from "viem"
-import type { LegacySipaDeployArgs } from "@oxide/l1-contracts/legacy_sipa.js"
+import { erc20Abi, formatUnits, parseAbi, type Address, type Hex } from "viem"
+import type { LegacySipaDeployArgs } from "@obsidion/l1-contracts/legacy_sipa.js"
 import { DEFAULT_CONTRACTS } from "@obsidion/core/constants"
 import {
   loadOxideDeployment,
@@ -24,6 +25,8 @@ import {
   BroadcasterContract,
   OxideSipaIntent,
   OxideTokenContract,
+  sipaNullifierHidingKey,
+  sipaFactoryOf,
   SipaSelfResolver,
   assertSubsidySweepsSipa,
   buildClaimSponsorPayload,
@@ -46,34 +49,35 @@ import {
   type SipaSweepRoute,
 } from "@obsidion/sdk"
 import {
-  ContactStorage,
-  SIPADepositStore,
+  claimSipaDeposits,
   createOxideL1Reader,
+  deploymentScanRange,
   deploymentSipaRoute,
   deriveBootstrapKey,
   deriveStealthKey,
-  getActiveNetworkId,
   isFailedSubmission,
-  isLoggingEnabled,
   isSettledSipaPhase,
+  loadRecords,
   resolveOxideAccountFactory,
+  scanSipaDeposits,
   selfSipaResolverKeys,
-  setActiveNetworkId,
-  setLoggingEnabled,
   setupSipaDiscovery,
+  sipaOriginOf,
   sipaRows,
   sipaSweepRoutes,
-  syncSipaDeposits,
-  trackSubmission,
-  upsertDepositL1WalletContact,
-  type SIPADepositRecord,
-  type SipaDepositSyncResult,
+  type SipaClaimResult,
+  type SipaDeposit,
+  type SipaDeposits,
   type SipaDiscoverySetup,
+  type SipaScanResult,
   type SipaFundingToken,
-  type SipaOrigin,
   type SipaRow,
 } from "../frontCore.ts"
 import type { Runtime } from "./boot.ts"
+import { chainScans } from "./chain.ts"
+import { stores } from "./stores.ts"
+import { trackSubmission } from "./submission.ts"
+import { networkIdOf } from "./sync.ts"
 import {
   RAIL_REGISTERED,
   claimSponsorContext,
@@ -183,10 +187,16 @@ export async function depositRows(rt: Runtime): Promise<SipaRow[]> {
   })
 }
 
-export async function depositStore(rt: Runtime): Promise<SIPADepositStore> {
-  const store = SIPADepositStore.get(rt.storage)
-  await store.load()
+export async function depositStore(rt: Pick<Runtime, "storage">): Promise<SipaDeposits> {
+  const store = stores(rt.storage).deposits
+  await store.ready
   return store
+}
+
+/** Every record, newest first. */
+export async function depositRecords(rt: Pick<Runtime, "storage">): Promise<SipaDeposit[]> {
+  const store = await depositStore(rt)
+  return [...(await loadRecords(store.view))].sort((a, b) => b.startTime - a.startTime)
 }
 
 const discoveries = new WeakMap<Runtime, Promise<SipaDiscoverySetup>>()
@@ -204,9 +214,9 @@ export function ensureDiscovery(rt: Runtime): Promise<SipaDiscoverySetup> {
       setupSipaDiscovery({
         pxe: rt.pxe as never,
         node: rt.node,
+        scans: chainScans(rt.storage, rt.l1),
         publicClient: rt.l1,
         tuple: rt.tuple,
-        network: rt.network,
         sponsorFpc: await rt.contractService.getContractAddress(DEFAULT_CONTRACTS.claimFpc),
         artifactFor: (address) => rt.broadcasterArtifact(address.toString()),
       }))().catch((err) => {
@@ -216,12 +226,6 @@ export function ensureDiscovery(rt: Runtime): Promise<SipaDiscoverySetup> {
     discoveries.set(rt, pending)
   }
   return pending
-}
-
-/** Records stamp the active network; set it the way the sync coordinator does when nothing has yet. */
-async function stampNetworkId(rt: Runtime): Promise<void> {
-  if (getActiveNetworkId()) return
-  setActiveNetworkId(`${rt.network}:${(await rt.node.getNodeInfo()).rollupVersion}`)
 }
 
 function recoveryAccountOf(rt: Runtime, keys: Keys): Promise<Address> {
@@ -246,8 +250,7 @@ async function derive(rt: Runtime, keys: Keys, day: number, nonce: number): Prom
     day,
     nonce,
     publicClient: rt.l1,
-    sipaFactory: field(tuple, "sipaFactory") as Address,
-    forwardingTable: field(tuple, "forwardingTable") as Address,
+    generation: tuple,
     rollupVersion: BigInt(field(tuple, "rollupVersion")),
   })
   return { ...resolved, user }
@@ -261,38 +264,29 @@ async function recordDerivation(
 ): Promise<void> {
   const store = await depositStore(rt)
   const { sipaAddress, sipaArgs, resolution, user } = derived
-  const sipaFactory = field(rt.tuple, "sipaFactory") as Address
-  const origin: SipaOrigin =
-    "recoveryAddress" in sipaArgs
-      ? {
-          protocol: "legacy-eoa",
-          sipaFactory,
-          ...sipaArgs,
-          rollupVersion: sipaArgs.rollupVersion.toString(),
-        }
-      : {
-          protocol: "account",
-          sipaFactory,
-          ...sipaArgs,
-          rollupVersion: sipaArgs.rollupVersion.toString(),
-          recoveryAccount: resolution.recoveryAccount.toString() as Address,
-          accountFactory: field(rt.tuple, "accountFactory") as Address,
-        }
-  await store.upsert(
-    sipaAddress,
-    { phase: store.get(sipaAddress)?.phase ?? "resolved", origin },
-    {
+  if (await store.get(sipaAddress)) return
+  await store.apply(sipaAddress, {
+    type: "derived",
+    fields: {
+      sipaAddress,
+      phase: "resolved",
+      origin: sipaOriginOf(sipaFactoryOf(rt.tuple, OxideSipaIntent.Deposit), sipaArgs, {
+        recoveryAccount: resolution.recoveryAccount.toString() as Address,
+        accountFactory: field(rt.tuple, "accountFactory") as Address,
+        forwardingTable: field(rt.tuple, "forwardingTable") as Address,
+      }),
       recipientL2Address: user.toString(),
       messageSecret: resolution.messageSecret.toString(),
       recipientHash: resolution.recipientHash.toString(),
       recoveryAddress: "",
       l1ChainId: rt.config.l1ChainId,
+      networkId: networkIdOf(rt),
       tokenAddress: tokens.token.address,
       amount: "0",
       tokenSymbol: tokens.token.symbol,
       startTime: Date.now(),
     },
-  )
+  })
 }
 
 /**
@@ -336,7 +330,7 @@ export async function sipaDeployed(
     await assertSubsidySweepsSipa(rt.l1, {
       ...params,
       deployArgs,
-      sipaFactory: field(rt.tuple, "sipaFactory") as Address,
+      sipaFactory: sipaFactoryOf(rt.tuple, params.intent as never),
     })
   return false
 }
@@ -383,7 +377,7 @@ async function broadcast(
     intentHash: intent.intentHash,
     sipa: sipaAddress,
     deployed,
-    sipaFactory: field(tuple, "sipaFactory") as Address,
+    sipaFactory: sipaFactoryOf(tuple, OxideSipaIntent.Deposit),
     intent: OxideSipaIntent.Deposit,
     deployArgs: sipaArgs,
     intentData: intent.intentData,
@@ -402,7 +396,7 @@ async function broadcast(
     ? await buildClaimSubscribePayload({ ...common, gate: subscribe.gate })
     : await buildClaimSponsorPayload(common)
   const operationId = `deposit_${randomUUID()}`
-  const tracker = trackSubmission(operationId, onSubmitted)
+  const tracker = trackSubmission((txHash) => onSubmitted(txHash as Hex))
   try {
     const { receipt } = await rt.wallet.sendTx(payload, {
       from: NO_FROM,
@@ -410,6 +404,7 @@ async function broadcast(
       additionalScopes: [user],
       fee: claimFpcSponsoredFee(policy, innerCalls),
       operationId,
+      onTxHash: tracker.onTxHash,
     })
     if (subscribe) noteSubscribed(keys.account, sponsor)
     return receipt.txHash.toString()
@@ -473,7 +468,6 @@ export interface CreatedDeposit {
 export async function createDeposit(rt: Runtime, request: DepositRequest): Promise<CreatedDeposit> {
   const keys = await keysOf(rt)
   const [tokens] = await Promise.all([depositTokens(rt), ensureDiscovery(rt)])
-  await stampNetworkId(rt)
   const account = keys.account.getAddress().toString()
   const slots = new DepositSlots(
     rt.storage,
@@ -544,42 +538,81 @@ async function quietly<T>(run: () => Promise<T>): Promise<T> {
  * `Sweep`, claim every settled one into the PXE (a free utility simulation) and keep the records
  * current. `refreshBalance` runs after each claim; the caller's own tick covers it otherwise.
  */
+const TX_AMOUNT_CAP_ABI = parseAbi(["function TX_AMOUNT_CAP() view returns (uint256)"])
+
 export async function syncDeposits(
   rt: Runtime,
   opts: { refreshBalance?: () => Promise<void> } = {},
-): Promise<SipaDepositSyncResult> {
+): Promise<{ scan: SipaScanResult; claim: SipaClaimResult; failed: number }> {
   const keys = await keysOf(rt)
   const [rows, tokenService] = await Promise.all([depositRows(rt), rt.tokenService()])
   await ensureDiscovery(rt)
-  await stampNetworkId(rt)
-  ContactStorage.get(rt.storage)
   const store = await depositStore(rt)
-  const recoveryAccount = await recoveryAccountOf(rt, keys)
-  return quietly(() =>
-    syncSipaDeposits({
+  const recipient = keys.account.getAddress()
+  const [recoveryAccount, masterNullifierHidingKey] = await Promise.all([
+    recoveryAccountOf(rt, keys),
+    sipaNullifierHidingKey(keys.account),
+  ])
+  const caps = new Map<string, Promise<bigint>>()
+  return quietly(async () => {
+    const scan = await scanSipaDeposits({
+      now: () => Date.now(),
       publicClient: rt.l1,
-      node: rt.node as never,
       wallet: rt.wallet,
-      tokenServiceFor: async () => tokenService,
-      refreshBalance: opts.refreshBalance,
+      node: rt.node,
+      masterNullifierHidingKey,
+      discover: true,
       store,
+      db: rt.storage.db(),
       tuple: rt.tuple,
-      recipient: keys.account.getAddress(),
+      recipient,
       stealthPublicKey: deriveStealthKey(keys.secretKey).publicKey,
       recoveryAccount,
       rows,
+      txAmountCap: (row) => {
+        let cap = caps.get(row.portal.toLowerCase())
+        if (!cap) {
+          cap = rt.l1.readContract({
+            address: row.portal,
+            abi: TX_AMOUNT_CAP_ABI,
+            functionName: "TX_AMOUNT_CAP",
+          })
+          caps.set(row.portal.toLowerCase(), cap)
+        }
+        return cap
+      },
       l1ChainId: rt.config.l1ChainId,
+      networkId: networkIdOf(rt),
       // A registration address is priced by its signed schedule, which this rail does not hold; its
       // phase is held for a pass that can price it.
       registrationScheduleFor: () => null,
-      onFundingWalletDetected: upsertDepositL1WalletContact,
-    }),
-  )
+      historyStartBlock: async (head) =>
+        (
+          await deploymentScanRange(rt.l1, rt.tuple, head)
+        ).fromBlock,
+    })
+    const pinnedL2Token = field(rt.tuple, "l2Token").toLowerCase()
+    const claim = await claimSipaDeposits({
+      now: () => Date.now(),
+      store,
+      node: rt.node as never,
+      recipient,
+      tuple: rt.tuple,
+      rows,
+      tokenServiceFor: async (l2Token) => {
+        if (l2Token.toLowerCase() !== pinnedL2Token)
+          throw new Error(`no token service for retired token ${l2Token}`)
+        return tokenService
+      },
+      refreshBalance: opts.refreshBalance,
+    })
+    return { scan, claim, failed: scan.failed + claim.failed }
+  })
 }
 
 /** A deposit record with what the chain says about it now. */
 export interface DepositView {
-  record: SIPADepositRecord
+  record: SipaDeposit
   slot?: DepositSlot
   label: DepositPhaseLabel
   /** The address's live L1 holding; absent once the deposit settled or when the read failed. */
@@ -591,7 +624,7 @@ export interface DepositView {
 /** The accepted token holding funds at the address: the first sweepable one, else the largest balance. */
 async function readFunding(
   rt: Runtime,
-  record: SIPADepositRecord,
+  record: SipaDeposit,
   facts: DepositFacts,
 ): Promise<{ token: SipaFundingToken; status: SipaFundingStatus }> {
   let best: { token: SipaFundingToken; status: SipaFundingStatus } | undefined
@@ -611,7 +644,7 @@ async function readFunding(
 
 async function viewDeposit(
   rt: Runtime,
-  record: SIPADepositRecord,
+  record: SipaDeposit,
   facts: DepositFacts,
   slot?: DepositSlot,
 ): Promise<DepositView> {
@@ -638,13 +671,13 @@ async function viewDeposit(
 export async function listDepositViews(
   rt: Runtime,
 ): Promise<{ facts: DepositFacts; views: DepositView[] }> {
-  const [facts, store, slots] = await Promise.all([
+  const [facts, records, slots] = await Promise.all([
     readDepositFacts(rt),
-    depositStore(rt),
+    depositRecords(rt),
     readAllSlots(rt.storage),
   ])
   const views: DepositView[] = []
-  for (const record of store.list()) {
+  for (const record of records) {
     views.push(await viewDeposit(rt, record, facts, slots.get(record.sipaAddress.toLowerCase())))
   }
   return { facts, views }
@@ -655,7 +688,7 @@ export async function getDepositView(
   address: string,
 ): Promise<{ facts: DepositFacts; view: DepositView } | undefined> {
   const store = await depositStore(rt)
-  const record = store.get(address as Address)
+  const record = await store.get(address as Address)
   if (!record) return undefined
   const [facts, slots] = await Promise.all([readDepositFacts(rt), readAllSlots(rt.storage)])
   const view = await viewDeposit(rt, record, facts, slots.get(address.toLowerCase()))

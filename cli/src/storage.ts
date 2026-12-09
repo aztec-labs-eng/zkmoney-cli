@@ -1,10 +1,22 @@
-/** File-backed `IStorageAdapter` for every front-core store the CLI mounts: one JSON map, atomic writes. */
+/**
+ * The CLI's one store file, a JSON map written atomically. It serves the CLI's own records as an
+ * `IStorageAdapter` and front-core's engine stores as a `DatabaseBackend`; their keys do not overlap.
+ */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
-import type { IStorageAdapter } from "./frontCore.ts"
+import {
+  openDatabase,
+  selectRange,
+  type Database,
+  type DatabaseBackend,
+  type IStorageAdapter,
+  type Op,
+  type RangeOptions,
+} from "./frontCore.ts"
 
-export class FileStorageAdapter implements IStorageAdapter {
+export class FileStorageAdapter implements IStorageAdapter, DatabaseBackend {
   private map: Record<string, string>
+  private database: Database | undefined
 
   constructor(private readonly path: string) {
     this.map = existsSync(path)
@@ -33,6 +45,32 @@ export class FileStorageAdapter implements IStorageAdapter {
 
   keys(): string[] {
     return Object.keys(this.map)
+  }
+
+  async get(key: string): Promise<string | undefined> {
+    return this.map[key]
+  }
+
+  async getMany(keys: readonly string[]): Promise<(string | undefined)[]> {
+    return keys.map((key) => this.map[key])
+  }
+
+  async range(prefix: string, opts?: RangeOptions): Promise<[string, string][]> {
+    return selectRange(Object.entries(this.map), prefix, opts)
+  }
+
+  async apply(ops: readonly Op[]): Promise<void> {
+    for (const [key, value] of ops) {
+      if (value === null) delete this.map[key]
+      else this.map[key] = value
+    }
+    this.flush()
+  }
+
+  /** The engine's view of this file: one serialized writer, its commits all or nothing. */
+  db(): Database {
+    this.database ??= openDatabase(this)
+    return this.database
   }
 
   private flush(): void {

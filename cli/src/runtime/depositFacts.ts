@@ -4,9 +4,9 @@
  * record. Pure, so every deposits command prints the same words for the same state.
  */
 import { formatUnits, parseUnits, type Address } from "viem"
-import { MAINNET_USDC, MAINNET_USDT } from "@oxide/l1-contracts/deposit_tokens.js"
+import { MAINNET_USDC, MAINNET_USDT } from "@obsidion/l1-contracts/deposit_tokens.js"
 import { DEFAULT_DECIMALS, Network } from "@obsidion/core/constants"
-import { isUnfundedSipaDeposit, type SIPADepositRecord, type SipaFundingToken } from "../frontCore.ts"
+import { isUnfundedSipaDeposit, type SipaDeposit, type SipaFundingToken } from "../frontCore.ts"
 import { amount } from "../output.ts"
 
 /**
@@ -72,10 +72,7 @@ export type DepositPhaseLabel =
  * One word for where a deposit stands. `liveBalance` is the address's current L1 holding when it was
  * read: funds the store has not seen yet still count as funded.
  */
-export function depositPhaseLabel(
-  record: SIPADepositRecord,
-  liveBalance?: bigint,
-): DepositPhaseLabel {
+export function depositPhaseLabel(record: SipaDeposit, liveBalance?: bigint): DepositPhaseLabel {
   switch (record.phase) {
     case "claimed":
       return "credited"
@@ -102,10 +99,7 @@ export function feeScale(feeToken: SipaFundingToken, sent: SipaFundingToken): bi
 }
 
 /** The record's amount in its token's units: the net once swept, the gross before, nothing while unfunded. */
-export function recordAmount(
-  record: SIPADepositRecord,
-  fallbackDecimals: number,
-): string | undefined {
+export function recordAmount(record: SipaDeposit, fallbackDecimals: number): string | undefined {
   const decimals = record.tokenDecimals ?? fallbackDecimals
   try {
     const atomic = record.netAmount ? BigInt(record.netAmount) : parseUnits(record.amount, decimals)

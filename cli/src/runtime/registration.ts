@@ -21,32 +21,31 @@ import {
   type Hex,
 } from "viem"
 import { privateKeyToAccount } from "viem/accounts"
-import {
-  DEFAULT_CONTRACTS,
-  SANDBOX_REGISTRATION_BENEFICIARY_ID,
-  WALLET_TOKEN_SYMBOL,
-  registrationFloor,
-} from "@obsidion/core/constants"
+import { createPace } from "@obsidion/core/cadence"
+import { DEFAULT_CONTRACTS, registrationFloor } from "@obsidion/core/constants"
 import { isAllZeroHex } from "@obsidion/core/oxide"
 import type { NameClaimResponse, RegistrationSchedule } from "@obsidion/core/types"
 import {
   AccountServiceClient,
-  PendingRegistrationStore,
-  SIPADepositStore,
   composeWireNameHash,
+  createTurn,
+  currentRegistration,
   createOxideL1Reader,
   createRegistrationDepositReader,
   createRegistrationSipaDeriver,
   deploymentSipaRoute,
   deriveBootstrapKey,
   isTerminalRegistrationPhase,
+  latestRegistration as latestOf,
+  loadRecords,
+  makeRegistrationDepositSeeder,
   matchWireNameHash,
+  memoryStore,
   pubkeyToR1KeyArg,
   rebuildRegistrationBroadcast,
-  recordRegistrationBroadcastSent,
   resumeOxideRegistration,
   retryDelay,
-  setActiveNetworkId,
+  seededRegistrationSalt,
   startOxideRegistrationSession,
   toWebAuthnAuthArg,
   withClaimRetry,
@@ -56,13 +55,14 @@ import {
   type OxideRegistrationEnv,
   type OxideRegistrationSessionDeps,
   type OxideRegistrationStage,
+  type OxideResume,
   type OxideResumeDeps,
   type OxideSessionResult,
   type OxideSignDeps,
   type PendingRegistrationRecord,
   type RegistrationBroadcastPayload,
   type RegistrationBroadcaster,
-  type RegistrationSipaSeed,
+  type RegistrationStore,
   type SipaFundingToken,
 } from "../frontCore.ts"
 import {
@@ -74,15 +74,19 @@ import {
   buildClaimSubscribePayload,
   buildSipaSweepBroadcasts,
   claimFpcSponsoredFee,
-  encodeLegacyRegistrationProofs,
   encodeRegistrationProofs,
   ensureContractRegisteredInPXE,
   fetchSipaEvents,
   getBroadcasterArtifact,
   readNameClaimLog,
+  noticeboardPostInteractions,
+  sipaFactoryOf,
   type WebAuthnAlphaAuthProvider,
 } from "@obsidion/sdk"
+import { encodeLegacyRegistrationProofs } from "@obsidion/l1-contracts/intent.js"
 import type { Runtime } from "./boot.ts"
+import { stores } from "./stores.ts"
+import { networkIdOf } from "./sync.ts"
 import {
   RAIL_REGISTRATION_BROADCAST,
   bootstrapProviderFor,
@@ -121,6 +125,8 @@ export interface RegistrationKeys extends Keys {
   /** 0x-prefixed x‖y passkey key: the r1 key the sweep installs on the L1 account. */
   pubkeyHex: string
   credentialId: string
+  /** Where the passkey lives: a security key, or this CLI's key file. */
+  kind: "software" | "fido2"
   provider: WebAuthnAlphaAuthProvider
 }
 
@@ -132,11 +138,28 @@ export async function registrationKeysOf(rt: Runtime): Promise<RegistrationKeys>
     secretKey: unlocked.masterSecret,
     pubkeyHex: `0x${authenticator.pubkeyHex}`,
     credentialId: authenticator.credentialId,
+    kind: unlocked.file.kind,
     provider: providerFor(authenticator),
   }
 }
 
 /** The passkey as OxideAccount's on-chain verifier takes it: the r1 key and a WebAuthn signer. */
+/** A seconds clock for the claim retry's waits: it ticks while a wait holds it. */
+function secondsClock() {
+  const clock = memoryStore(Math.floor(Date.now() / 1000))
+  return {
+    get: clock.get,
+    subscribe(listener: () => void) {
+      const off = clock.subscribe(listener)
+      const timer = setInterval(() => clock.set(Math.floor(Date.now() / 1000)), 1000)
+      return () => {
+        clearInterval(timer)
+        off()
+      }
+    },
+  }
+}
+
 export async function oxideAccountPasskey(
   provider: WebAuthnAlphaAuthProvider,
 ): Promise<AccountPasskey> {
@@ -174,7 +197,26 @@ export function accountServiceFor(rt: Runtime, keys: Keys): AccountServiceClient
   return new AccountServiceClient(url, {
     testMode: rt.network === Network.SANDBOX,
     bootstrapProvider: bootstrapProviderFor(keys.secretKey),
+    now: () => Date.now(),
   })
+}
+
+/**
+ * The account service's edge answers a bare 403 to a request from a country or region it blocks,
+ * which front-core reads as a refusal with no reason. Say what it most likely is.
+ */
+async function refusedAtEdge<T>(rt: Runtime, request: () => Promise<T>): Promise<T> {
+  try {
+    return await request()
+  } catch (err) {
+    const e = err as { code?: string; detail?: string; data?: { status?: string } }
+    if (e.code === "accountService.refused" && e.data?.status === "403" && e.detail === "Forbidden")
+      fail(
+        `the account service at ${rt.config.accountServiceUrl.value} answered 403 Forbidden, so no claim was signed`,
+        "it does not serve some countries and regions; run the command from a supported location",
+      )
+    throw err
+  }
 }
 
 // ── Context: the chain facts every registration command reads once ──────────────
@@ -186,6 +228,32 @@ const SCHEDULE_ABI = parseAbi([
   "function nextBeneficiaryId() view returns (uint256)",
 ])
 
+/** The registration records, read by account as the CLI's commands ask for them. */
+export interface PendingRegistrations {
+  store: RegistrationStore
+  /** Every record, newest first. */
+  list(): Promise<PendingRegistrationRecord[]>
+  /** The newest record of the L1 account. */
+  get(account: string): Promise<PendingRegistrationRecord | null>
+  /** The newest record still in flight, of one wallet when `l2Address` names it. */
+  current(l2Address?: string): Promise<PendingRegistrationRecord | null>
+}
+
+export function pendingRegistrations(store: RegistrationStore): PendingRegistrations {
+  const records = async () =>
+    [...(await loadRecords(store.view))].sort((a, b) => b.startTime - a.startTime)
+  return {
+    store,
+    list: records,
+    get: async (account) => latestOf(await records(), account),
+    current: async (l2Address) => currentRegistration(await records(), l2Address),
+  }
+}
+
+/** Sessions, ticks and rebuilds take turns: two ticks would double-broadcast. */
+const registrationTurn = createTurn()
+const registrationPace = createPace()
+
 export interface RegistrationContext {
   env: OxideRegistrationEnv
   l1: OxideL1Reader
@@ -196,13 +264,12 @@ export interface RegistrationContext {
   schedule: RegistrationSchedule
   /** The controller when the deployment has one, else the registry, which then holds the schedule. */
   scheduleSource: Address
-  pending: PendingRegistrationStore
+  pending: PendingRegistrations
 }
 
 export async function registrationContext(rt: Runtime): Promise<RegistrationContext> {
   const env = await rt.env()
   const portal = (rt.config.addressOverrides.portal ?? rt.config.oxide.portal) as Address
-  const sipaFactory = need(rt.tuple.sipaFactory, "sipaFactory") as Address
   const controller = rt.tuple.registrationController
   const scheduleSource = (
     controller && !isAllZeroHex(controller) ? controller : env.registry
@@ -223,8 +290,9 @@ export async function registrationContext(rt: Runtime): Promise<RegistrationCont
     }),
   ])
   const feeToken: SipaFundingToken = { address: token, symbol, decimals }
-  const pending = PendingRegistrationStore.get(rt.storage)
-  await pending.load()
+  const registrations = stores(rt.storage).registrations
+  await registrations.ready
+  const pending = pendingRegistrations(registrations)
   return {
     env,
     l1: createOxideL1Reader(rt.l1),
@@ -235,35 +303,6 @@ export async function registrationContext(rt: Runtime): Promise<RegistrationCont
     scheduleSource,
     pending,
   }
-}
-
-/**
- * The allowlisted fee beneficiary the intent commits to. The configured id when this deployment
- * allowlisted it, else the newest one; a controller seeds only id 0, so a baked-in id can name an
- * entry a deployment never added, and the sweep would revert after the deposit.
- */
-export async function resolveBeneficiary(rt: Runtime, source: Address): Promise<Address> {
-  const at = (id: bigint) =>
-    rt.l1.readContract({
-      address: source,
-      abi: SCHEDULE_ABI,
-      functionName: "beneficiaries",
-      args: [id],
-    })
-  const preferred = await at(SANDBOX_REGISTRATION_BENEFICIARY_ID)
-  if (preferred !== zeroAddress) return preferred
-  const next = await rt.l1.readContract({
-    address: source,
-    abi: SCHEDULE_ABI,
-    functionName: "nextBeneficiaryId",
-  })
-  if (next > 0n) {
-    const newest = await at(next - 1n)
-    if (newest !== zeroAddress) return newest
-  }
-  fail(
-    "the registration controller allowlists no fee beneficiary, so a registration cannot be priced",
-  )
 }
 
 export const predictedL1Account = (ctx: RegistrationContext, keys: Keys): Promise<Address> =>
@@ -373,26 +412,38 @@ export function registrationBroadcaster(
       intentHash: payload.sipaArgs.intentHash,
       sipa: payload.sipaAddress,
       deployed,
-      sipaFactory: need(tuple.sipaFactory, "sipaFactory") as Address,
+      sipaFactory: sipaFactoryOf(tuple, OxideSipaIntent.Registration),
       intent: OxideSipaIntent.Registration,
       deployArgs: payload.sipaArgs,
       intentData: payload.registrationData,
-      proofs: ("recoveryAddress" in payload.sipaArgs
-        ? encodeLegacyRegistrationProofs
-        : encodeRegistrationProofs)({
-        consentSig: payload.consentSig,
-        bootstrap: payload.bootstrap,
-        domainAuth: payload.domainAuth,
-        signedTerms: payload.signedTerms,
-        r1Install: payload.r1Install,
-      }),
+      proofs:
+        "recoveryAddress" in payload.sipaArgs
+          ? encodeLegacyRegistrationProofs({
+              consentSig: payload.consentSig,
+              domainAuth: payload.domainAuth,
+              signedTerms: payload.signedTerms,
+              r1Install: payload.r1Install as never,
+            })
+          : encodeRegistrationProofs({
+              consentSig: payload.consentSig,
+              bootstrap: payload.bootstrap,
+              domainAuth: payload.domainAuth,
+              signedTerms: payload.signedTerms,
+              r1Install: payload.r1Install,
+            }),
       operationExecutor: need(tuple.operationExecutor, "operationExecutor") as Address,
       chainId: BigInt(rt.config.l1ChainId),
       routes,
     })
-    const innerCalls = (await Promise.all(interactions.map((call) => call.request()))).flatMap(
-      (p) => p.calls,
+    // The recovery entries ride the broadcast, as the web wallet's registration posts them.
+    const recovery = await noticeboardPostInteractions(
+      rt.wallet,
+      rt.contractService,
+      payload.recovery,
     )
+    const innerCalls = (
+      await Promise.all([...interactions, ...recovery].map((call) => call.request()))
+    ).flatMap((p) => p.calls)
     const common = {
       fpcAddress,
       fpcArtifact,
@@ -418,51 +469,14 @@ export function registrationBroadcaster(
   }
 }
 
-/**
- * Records the deposit's claim inputs for the SIPA rail: the discovery event cannot tell a
- * registration deposit from a plain one, so the wallet seeds the record itself.
- */
-function depositSeeder(rt: Runtime, env: OxideRegistrationEnv) {
-  let networkId: Promise<string> | undefined
-  return async (seed: RegistrationSipaSeed): Promise<void> => {
-    const store = SIPADepositStore.get(rt.storage)
-    await store.load()
-    const existing = store.get(seed.sipaAddress)
-    if (existing?.registrationFee !== undefined) return
-    networkId ??= rt.node.getNodeInfo().then((info) => `${rt.network}:${info.rollupVersion}`)
-    setActiveNetworkId(await networkId)
-    await store.upsert(
-      seed.sipaAddress,
-      {
-        phase: existing?.phase ?? "broadcast",
-        reorgEpoch: existing?.reorgEpoch,
-        registrationFee: seed.registrationFee.toString(),
-      },
-      {
-        recipientL2Address: seed.recipientL2Address,
-        messageSecret: seed.messageSecret,
-        recipientHash: seed.recipientHash,
-        recoveryAddress: seed.origin.protocol === "legacy-eoa" ? seed.origin.recoveryAddress : "",
-        origin: seed.origin,
-        l1ChainId: env.l1ChainId,
-        amount: "0",
-        tokenSymbol: WALLET_TOKEN_SYMBOL,
-        startTime: Date.now(),
-        tokenAddress: env.feeToken,
-        intent: "registration",
-      },
-    )
-  }
-}
-
 /** Whether the broadcast mined: the `SIPA` event it sends this account is in the PXE. */
 async function registrationBroadcastSeen(
   rt: Runtime,
   record: PendingRegistrationRecord,
 ): Promise<boolean> {
-  const store = SIPADepositStore.get(rt.storage)
-  await store.load()
-  const salt = store.get(record.sipaAddress as Address)?.messageSecret
+  const store = stores(rt.storage).deposits
+  await store.ready
+  const salt = (await store.get(record.sipaAddress))?.messageSecret
   if (!salt) throw new Error(`registration deposit ${record.sipaAddress} is not seeded`)
   const token = await oxideToken(rt)
   const events = await fetchSipaEvents(
@@ -479,7 +493,7 @@ function localTagResolver(rt: Runtime, ctx: RegistrationContext) {
   return async (nameHash: Hex): Promise<string | null> => {
     const known = [
       readAccountFile(rt.config.home, rt.config.dir)?.identity?.tag,
-      ...ctx.pending.list().map((r) => r.tag),
+      ...(await ctx.pending.list()).map((r) => r.tag),
     ]
     for (const tag of known) {
       const match = matchWireNameHash(tag, ctx.env.ensDomain, nameHash)
@@ -505,14 +519,27 @@ async function signDepsFor(
     r1Key: pubkeyToR1KeyArg(keys.pubkeyHex),
     passkey: await oxideAccountPasskey(keys.provider),
     credentialId: keys.credentialId,
+    nonDiscoverable: () => false,
+    passkeyFacts: () => ({ securityKey: keys.kind === "fido2" }),
     l1: ctx.l1,
     deriveRegistrationSipa: createRegistrationSipaDeriver({
       publicClient: rt.l1,
       env: ctx.env,
       tuple: rt.tuple,
     }),
-    seedSipaDeposit: depositSeeder(rt, ctx.env),
+    seedSipaDeposit: depositSeeder(rt, ctx),
+    seededSipaSalt: seededRegistrationSalt(stores(rt.storage).deposits),
   }
+}
+
+/** Records the deposit's claim inputs for the SIPA rail: discovery cannot tell a registration deposit from a plain one. */
+function depositSeeder(rt: Runtime, ctx: RegistrationContext) {
+  return makeRegistrationDepositSeeder(stores(rt.storage).deposits, {
+    feeToken: ctx.env.feeToken,
+    l1ChainId: ctx.env.l1ChainId,
+    networkId: networkIdOf(rt),
+    now: () => Date.now(),
+  })
 }
 
 // ── Session ────────────────────────────────────────────────────────────────────
@@ -544,32 +571,37 @@ export async function startRegistration(
   const sign = await signDepsFor(rt, ctx, keys)
   let claim: NameClaimResponse | undefined
   const deps: OxideRegistrationSessionDeps = {
+    now: () => Date.now(),
+    turn: registrationTurn,
+    registrations: ctx.pending.store,
     tag,
     env: ctx.env,
     masterSecret: keys.secretKey,
     l2Address: keys.account.getAddress().toString() as Hex,
     accountService: {
       signDomain: async (req) => {
-        claim = await withClaimRetry(() => accountService.signDomain(req), {
-          onWait: (reason) => note(`${time(Date.now())}  waiting for the claim server (${reason})`),
-        })
+        claim = await withClaimRetry(
+          () => refusedAtEdge(rt, () => accountService.signDomain(req)),
+          {
+            onWait: (reason) =>
+              note(`${time(Date.now())}  waiting for the claim server (${reason})`),
+            now: () => Date.now(),
+            seconds: secondsClock(),
+          },
+        )
         return claim
       },
     },
-    beneficiary: await resolveBeneficiary(rt, ctx.scheduleSource),
     scheduleFee: async () => ctx.schedule.fee,
     r1Key: sign.r1Key,
     passkey: sign.passkey,
     credentialId: sign.credentialId,
+    passkeyFacts: sign.passkeyFacts,
     seedSipaDeposit: sign.seedSipaDeposit,
     l1: ctx.l1,
     deriveRegistrationSipa: sign.deriveRegistrationSipa,
-    pendingStore: ctx.pending,
     resolveLocalTag: localTagResolver(rt, ctx),
     onStage: opts.onStage,
-    onCheckpoint: async (record) => {
-      if (claim) await saveRegistrationTerms(rt, termsFromClaim(record.account, tag, claim))
-    },
     ...(opts.replaced
       ? {
           replaced: {
@@ -582,6 +614,8 @@ export async function startRegistration(
       : {}),
   }
   const result = await startOxideRegistrationSession(deps)
+  if (claim && result.status === "awaiting_deposit")
+    await saveRegistrationTerms(rt, termsFromClaim(result.oxideAccount, tag, claim))
   return { result, claim }
 }
 
@@ -613,7 +647,7 @@ function registrationDepositReader(
     registrationRoute: deploymentSipaRoute(rt.tuple, OxideSipaIntent.Registration),
     registry: ctx.env.registry,
     registrationController: ctx.scheduleSource,
-    store: SIPADepositStore.get(rt.storage),
+    store: stores(rt.storage).deposits,
     termsFor,
   })
 }
@@ -633,7 +667,8 @@ export async function observeDeposits(rt: Runtime): Promise<void> {
 export async function resumeDeps(rt: Runtime, ctx: RegistrationContext): Promise<OxideResumeDeps> {
   // `termsFor` is synchronous, so the stored terms are read up front for every record.
   const terms = new Map<string, RegistrationTerms>()
-  for (const record of ctx.pending.list()) {
+  const records = await ctx.pending.list()
+  for (const record of records) {
     const stored = await loadRegistrationTerms(rt, record.account, record.tag)
     if (stored) terms.set(record.account.toLowerCase(), stored)
   }
@@ -642,13 +677,21 @@ export async function resumeDeps(rt: Runtime, ctx: RegistrationContext): Promise
     l1: ctx.l1,
     deposits: registrationDepositReader(rt, ctx, (account) => {
       const stored = terms.get(account.toLowerCase())
-      const record = ctx.pending.get(account)
+      const record = latestOf(records, account)
       const schedule = signedSchedule(stored)
       return schedule && (record?.fee === undefined || schedule.fee === BigInt(record.fee))
         ? { fee: schedule.fee, minDeposit: schedule.min }
         : undefined
     }),
-    pendingStore: ctx.pending,
+    now: () => Date.now(),
+    turn: registrationTurn,
+    registrations: ctx.pending.store,
+    close: async (record, event) => {
+      await ctx.pending.store.apply(record.sipaAddress, event)
+    },
+    pace: registrationPace,
+    sweepSent: async (sipa, txHash) =>
+      void (await stores(rt.storage).deposits.apply(sipa, { type: "sweepSent", txHash })),
     resolveLocalTag: localTagResolver(rt, ctx),
   }
 }
@@ -715,7 +758,7 @@ export function registrationPublisher(
             )
           if (rebuilt.kind === "spent") return false
           if (rebuilt.kind === "wait") {
-            note(`note: not published yet: ${rebuilt.reason.toLowerCase()}`)
+            note(`note: not published yet; trying again in ${Math.ceil(rebuilt.ms / 1000)}s`)
             dueAt = Date.now() + rebuilt.ms
             return false
           }
@@ -723,7 +766,7 @@ export function registrationPublisher(
         }
         await registrationBroadcaster(rt, ctx, keys, record.tag)(signed)
       }
-      await recordRegistrationBroadcastSent(ctx.pending, record.account, record.sipaAddress)
+      await ctx.pending.store.broadcastSent(record.sipaAddress)
       return true
     } catch (err) {
       if (err instanceof CliError) throw err
@@ -770,8 +813,8 @@ export async function readRegistrationProgress(
     owner === zeroAddress
       ? false
       : owner.toLowerCase() === record.account.toLowerCase()
-        ? true
-        : null
+      ? true
+      : null
   const schedule = scheduleForRecord(record, terms, ctx.schedule)
   return {
     record,
@@ -784,11 +827,11 @@ export async function readRegistrationProgress(
 }
 
 /** The newest record still in flight, else the newest of any phase. */
-export function latestRegistration(
+export async function latestRegistration(
   ctx: RegistrationContext,
   l2Address?: string,
-): PendingRegistrationRecord | null {
-  return ctx.pending.current(l2Address) ?? ctx.pending.list()[0] ?? null
+): Promise<PendingRegistrationRecord | null> {
+  return (await ctx.pending.current(l2Address)) ?? (await ctx.pending.list())[0] ?? null
 }
 
 export type WaitOutcome = "confirmed" | "taken" | "failed" | "needs_recovery" | "timeout"
@@ -821,9 +864,9 @@ export async function waitForRegistration(
   let lastSwept = record.sweptAt !== undefined
   for (;;) {
     await observeDeposits(rt)
-    const outcome = await resumeOxideRegistration(deps, { expectedRecord: expected })
-    await opts.publish(ctx.pending.get(record.account) ?? record)
-    const current = ctx.pending.get(record.account) ?? record
+    const { outcome } = await resumeOxideRegistration(deps, { expectedRecord: expected })
+    await opts.publish((await ctx.pending.get(record.account)) ?? record)
+    const current = (await ctx.pending.get(record.account)) ?? record
     if (current.broadcast !== lastBroadcast) {
       lastBroadcast = current.broadcast
       if (current.broadcast) opts.onLine("relayers notified")

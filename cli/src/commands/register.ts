@@ -1,11 +1,11 @@
 import { Command } from "commander"
+import { setLoggingEnabled } from "../logging.ts"
 import type { Address, Hex } from "viem"
 import {
   composeWireNameHash,
   isTerminalRegistrationPhase,
   normalizeTag,
   resumeOxideRegistration,
-  setLoggingEnabled,
   type PendingRegistrationRecord,
   type RegistrationBroadcastPayload,
 } from "../frontCore.ts"
@@ -89,7 +89,7 @@ async function ensureRegistration(
 ): Promise<Ensured> {
   const account = await predictedL1Account(ctx, keys)
   const nameHash = composeWireNameHash(tag, ctx.env.ensDomain)
-  const prior = ctx.pending.get(account)
+  const prior = await ctx.pending.get(account)
   const live = prior && !isTerminalRegistrationPhase(prior.phase) ? prior : undefined
   if (live && live.nameHash.toLowerCase() === nameHash.toLowerCase()) {
     return { kind: "pending", record: live, resumed: true, replayed: false }
@@ -127,8 +127,8 @@ async function ensureRegistration(
             result.reason === "blocked"
               ? `@${tag} is blocked and cannot be registered`
               : result.reason === "reserved"
-                ? `@${tag} is reserved by someone else's live claim`
-                : `@${tag} is already registered to another account`,
+              ? `@${tag} is reserved by someone else's live claim`
+              : `@${tag} is already registered to another account`,
             "pick another tag",
           )
         case "already_registered":
@@ -148,7 +148,7 @@ async function ensureRegistration(
     },
   )
   if (registered || !result.sipaAddress) return { kind: "registered", account: result.account }
-  const record = ctx.pending.get(result.account)
+  const record = await ctx.pending.get(result.account)
   if (!record)
     fail(
       `the record for @${tag} is missing from ${storagePath(rt.config)}`,
@@ -301,7 +301,7 @@ export function registerCommand(): Command {
               : "not published yet; the address stays valid and --wait keeps trying",
           )
         }
-        record = ctx.pending.get(record.account) ?? record
+        record = (await ctx.pending.get(record.account)) ?? record
 
         if (opts.fund) await fund(rt, ctx, record, opts.full)
 
@@ -314,7 +314,7 @@ export function registerCommand(): Command {
           onLine: (line) => print(`${time(Date.now())}  ${line}`),
           publish,
         })
-        const final = ctx.pending.get(record.account) ?? record
+        const final = (await ctx.pending.get(record.account)) ?? record
         switch (outcome) {
           case "confirmed":
             await rememberRegistered(rt, ctx, final)
@@ -351,7 +351,7 @@ export function registerCommand(): Command {
       const rt = await boot(cmd.optsWithGlobals<Globals>())
       try {
         const ctx = await registrationContext(rt)
-        let record = latestRegistration(ctx)
+        let record = await latestRegistration(ctx)
         if (!record) {
           print("No registration in progress.")
           return
@@ -359,10 +359,10 @@ export function registerCommand(): Command {
         if (!isTerminalRegistrationPhase(record.phase)) {
           // Observes only: the registry read closes a swept record; nothing is signed here.
           await observeDeposits(rt)
-          const outcome = await resumeOxideRegistration(await resumeDeps(rt, ctx), {
+          const { outcome } = await resumeOxideRegistration(await resumeDeps(rt, ctx), {
             expectedRecord: { account: record.account, nameHash: record.nameHash },
           })
-          record = ctx.pending.get(record.account) ?? record
+          record = (await ctx.pending.get(record.account)) ?? record
           if (outcome === "confirmed") await rememberRegistered(rt, ctx, record)
         }
         await printStatus(rt, ctx, record, opts.full)

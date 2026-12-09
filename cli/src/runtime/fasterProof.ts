@@ -20,10 +20,13 @@ export interface FasterProof {
 export async function quoteFasterProof(
   rt: Pick<Runtime, "node" | "l1" | "config" | "tuple">,
 ): Promise<FasterProof> {
-  const estimate = await new WithdrawalSpeedupEstimator({
-    node: rt.node as never,
-    publicClient: rt.l1 as never,
-  }).estimate(CLI_BURN_LANDING)
+  const estimate = await new WithdrawalSpeedupEstimator(
+    {
+      node: rt.node as never,
+      publicClient: rt.l1 as never,
+    },
+    { now: () => Math.floor(Date.now() / 1000) },
+  ).estimate(CLI_BURN_LANDING)
   const { proverTip } = await quoteWithdrawalProverTip(rt.l1 as never, {
     chainId: BigInt(rt.config.l1ChainId),
     proverSubsidy: rt.tuple.proverSubsidy as Address | undefined,

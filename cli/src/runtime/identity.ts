@@ -5,7 +5,7 @@ import {
   deriveBootstrapKey,
   resolveOxideAccountFactory,
 } from "../frontCore.ts"
-import { readNameOf } from "@oxide/l1-contracts"
+import { readNameOf } from "@obsidion/l1-contracts/name_registry.js"
 import { isAllZeroHex } from "@obsidion/core/oxide"
 import type { Runtime } from "./boot.ts"
 

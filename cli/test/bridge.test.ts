@@ -2,13 +2,13 @@ import { WITHDRAW_RELAYER_TIP } from "@obsidion/core/constants"
 import {
   predictAcrossBridgeEscrowAddressLocally,
   type AcrossBridgeEscrowArgs,
-} from "@oxide/l1-contracts/across_bridge_on_withdraw.js"
+} from "@obsidion/l1-contracts/across_bridge_on_withdraw.js"
 import {
   CctpBridgeRoute,
   CctpFinality,
   predictCctpBridgeEscrowAddressLocally,
   type CctpBridgeEscrowArgs,
-} from "@oxide/l1-contracts/cctp_bridge_on_withdraw.js"
+} from "@obsidion/l1-contracts/cctp_bridge_on_withdraw.js"
 import type { Address, Hex } from "viem"
 import { describe, expect, it } from "vitest"
 import type { WithdrawalRecord } from "../src/frontCore.ts"
@@ -201,7 +201,9 @@ describe("bridgeState", () => {
     expect(bridgeState(view({ recovered: { to: recipient, txHashes: [runTxHash] } })).settled).toBe(
       true,
     )
-    expect(bridgeState(view({}, { phase: "failed", error: "boom" }))).toEqual({
+    expect(
+      bridgeState(view({}, { phase: "failed", failure: { code: "unknown", detail: "boom" } })),
+    ).toEqual({
       label: "the burn failed: boom",
       settled: true,
     })

@@ -1,6 +1,7 @@
 import { Command } from "commander"
 import { DEFAULT_DECIMALS } from "@obsidion/core/constants"
-import { WithdrawalStorage, withdrawalAmounts } from "../frontCore.ts"
+import { withdrawalAmounts } from "../frontCore.ts"
+import { stores } from "../runtime/stores.ts"
 import { amount, fail, fields, note, print, shorten, table, time, when } from "../output.ts"
 import { boot, type Runtime } from "../runtime/boot.ts"
 import { fasterEta } from "../runtime/fasterProof.ts"
@@ -129,11 +130,10 @@ export function withdrawalsCommand(): Command {
     .option("--full", "print full addresses and hashes")
     .action(async (opts: { limit: string; full?: boolean }, cmd: Command) => {
       await withRuntime(cmd, async (rt) => {
-        const store = WithdrawalStorage.get(rt.storage)
-        await store.load()
-        if (store.list().some((r) => !isTerminal(r))) await (await withdrawalTracker(rt)).syncOnce()
-        const rows = store
-          .list()
+        const store = stores(rt.storage).withdrawals
+        if ((await store.all()).some((r) => !isTerminal(r)))
+          await (await withdrawalTracker(rt)).syncOnce()
+        const rows = [...(await store.all())]
           .sort((a, b) => b.startTime - a.startTime)
           .slice(0, Number(opts.limit))
         if (!rows.length) return print("No withdrawals yet.")

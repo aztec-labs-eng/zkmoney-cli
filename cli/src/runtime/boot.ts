@@ -19,10 +19,10 @@ import {
   createClassArtifactResolver,
   getBroadcasterArtifact,
   resolveInstanceArtifact,
-  readOxideTokenImmutables,
   ObsidionWallet,
   TokenService,
   createNode,
+  readNetworkId,
   type Network,
   type ObsidionAccount,
   type OxideTokenImmutables,
@@ -30,6 +30,7 @@ import {
 import {
   createOxideTeeSignerSource,
   oxideEnvFromTuple,
+  portalTokenImmutables,
   resolveOxideAccountFactory,
   type OxideRegistrationEnv,
 } from "../frontCore.ts"
@@ -143,7 +144,7 @@ function tokenImmutablesSource(l1: PublicClient, tuple: OxideEnvTuple) {
       throw new Error(
         `no immutables are known for token ${token}; the manifest names ${tuple.l2Token}`,
       )
-    immutables ??= readOxideTokenImmutables(portal)
+    immutables ??= portalTokenImmutables(portal, tuple.l2TokenImmutables)
     immutables.catch(() => (immutables = undefined))
     return immutables
   }
@@ -151,7 +152,6 @@ function tokenImmutablesSource(l1: PublicClient, tuple: OxideEnvTuple) {
 
 export async function boot(opts: Flags = {}): Promise<Runtime> {
   const { config, network, node, tuple, l1, l1Chain } = await bootReadOnly(opts)
-  TokenService.setImmutablesSource(tokenImmutablesSource(l1, tuple))
   const pxe = await createPXE(
     node,
     {
@@ -162,7 +162,6 @@ export async function boot(opts: Flags = {}): Promise<Runtime> {
     },
     { loggers: {} },
   )
-  const wallet = new ObsidionWallet(pxe, node)
   // Contracts resolve to the artifacts the profile's manifest pins for their on-chain class, as in
   // the web wallet; the bundled artifacts are another build of the same contracts.
   const resolveClassArtifact = createClassArtifactResolver(
@@ -173,19 +172,17 @@ export async function boot(opts: Flags = {}): Promise<Runtime> {
       expectedSha256: config.artifactManifestSha256,
     }),
   )
-  ContractService.resetInstance()
-  const contractService = ContractService.getInstance(
-    new NodeContractServiceStorage(network),
-    node,
-    pxe,
-    network,
-    {
-      source: "profile",
-      config: config.snapshot,
-      resolveClassArtifact,
-      oxideEnvProfile: config.oxide,
-    },
-  )
+  const wallet = new ObsidionWallet(pxe, node, await readNetworkId(node), {
+    tokenImmutables: tokenImmutablesSource(l1, tuple),
+    contractService: (node, pxe) =>
+      new ContractService(new NodeContractServiceStorage(network), node, pxe, network, {
+        source: "profile",
+        config: config.snapshot,
+        resolveClassArtifact,
+        oxideEnvProfile: config.oxide,
+      }),
+  })
+  const contractService = wallet.contractService
   const storage = new FileStorageAdapter(storagePath(config))
 
   let envPromise: Promise<OxideRegistrationEnv> | undefined
@@ -262,6 +259,7 @@ export async function boot(opts: Flags = {}): Promise<Runtime> {
           l1RpcUrl: config.l1RpcUrl.value,
           l1Chain,
           getTuple: () => tuple,
+          oxideClient: () => contractService.getOxideClient() ?? undefined,
         })
         const signer = await tee.load()
         if (!signer)

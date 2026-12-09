@@ -11,7 +11,7 @@ import { paylinkCommand } from "./commands/paylink.ts"
 import { paymentsCommand } from "./commands/payments.ts"
 import { sendCommand } from "./commands/send.ts"
 import { withdrawCommand, withdrawalsCommand } from "./commands/withdraw.ts"
-import { setLoggingEnabled } from "./frontCore.ts"
+import { setLoggingEnabled } from "./logging.ts"
 import { CliError, note, rpcRefusal } from "./output.ts"
 
 // front-core's machines log to stdout; only ZKMONEY_DEBUG lets that through the plain output.

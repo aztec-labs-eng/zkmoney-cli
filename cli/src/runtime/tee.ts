@@ -13,6 +13,7 @@ export function teeSignerFor(rt: Runtime): Promise<RegisteredTeeSigner | undefin
       l1RpcUrl: rt.config.l1RpcUrl.value,
       l1Chain: rt.l1Chain,
       getTuple: () => rt.tuple,
+      oxideClient: () => rt.contractService.getOxideClient() ?? undefined,
     }).load()
     signers.set(rt, signer)
   }

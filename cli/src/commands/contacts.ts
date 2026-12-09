@@ -1,24 +1,25 @@
 import { Command } from "commander"
 import { getAddress, isAddress } from "viem"
 import {
-  ContactStorage,
   normalizeTag,
   resolveTagViaRegistry,
   validateAddress,
   type Contact,
+  type Contacts,
 } from "../frontCore.ts"
 import { loadConfig } from "../config.ts"
 import { fail, fields, print, shorten, table } from "../output.ts"
 import { boot, storagePath } from "../runtime/boot.ts"
 import { registryOpts } from "../runtime/sync.ts"
 import { FileStorageAdapter } from "../storage.ts"
+import { stores } from "../runtime/stores.ts"
 
 type Globals = { home?: string; profile?: string; nodeUrl?: string; l1Rpc?: string }
 
 /** The contact book alone, without a PXE. */
-async function contactsOf(cmd: Command): Promise<ContactStorage> {
+async function contactsOf(cmd: Command): Promise<Contacts> {
   const config = await loadConfig(cmd.optsWithGlobals<Globals>())
-  return ContactStorage.get(new FileStorageAdapter(storagePath(config)))
+  return stores(new FileStorageAdapter(storagePath(config))).contacts
 }
 
 const live = (c: Contact) => !c.l1Wallet?.deletedAt
@@ -102,7 +103,7 @@ export function contactsCommand(): Command {
           if (resolved.status === "notFound") fail(`@${tag} is not registered`)
           if (resolved.status === "staleRollup")
             fail(`@${tag} has not upgraded to the current network yet`)
-          const saved = await ContactStorage.get(rt.storage).addOrMergeContact({
+          const saved = await stores(rt.storage).contacts.addOrMergeContact({
             name: label,
             address: resolved.l2Address,
             addressKind: "aztec-l2",
@@ -131,7 +132,7 @@ export function contactsCommand(): Command {
     .description("every saved contact")
     .option("--full", "print full addresses")
     .action(async (opts: { full?: boolean }, cmd: Command) => {
-      const rows = (await (await contactsOf(cmd)).getEntries()).filter(live)
+      const rows = [...(await (await contactsOf(cmd)).all())].filter(live)
       if (!rows.length) return print("No contacts yet.")
       print(
         table(
@@ -146,11 +147,12 @@ export function contactsCommand(): Command {
     .description("forget a saved contact")
     .action(async (name: string, _opts: unknown, cmd: Command) => {
       const contacts = await contactsOf(cmd)
-      const contact = findContact(await contacts.getEntries(), name)
+      const contact = findContact([...(await contacts.all())], name)
       if (!contact) fail(`no contact "${name}"`)
       if (kindOf(contact) === "ethereum-l1") {
-        await contacts.deleteL1WalletContact({
+        await contacts.removeEntry({
           address: contact.address,
+          addressKind: "ethereum-l1",
           provider: contact.l1Wallet?.provider ?? "manual",
         })
       } else {

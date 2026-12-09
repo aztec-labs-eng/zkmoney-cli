@@ -208,12 +208,12 @@ export function depositsCommand(): Command {
               view.slot?.broadcastTxHash
                 ? shorten(view.slot.broadcastTxHash, opts.full)
                 : view.slot
-                  ? "not yet"
-                  : undefined,
+                ? "not yet"
+                : undefined,
             ],
             ["Created", when(record.startTime)],
             ["Settled", record.endTime ? when(record.endTime) : undefined],
-            ["Error", record.error],
+            ["Error", record.failure ? record.failure.detail ?? record.failure.code : undefined],
           ]),
         )
         if (view.label === "needs recovery")
@@ -245,7 +245,7 @@ export function depositsCommand(): Command {
               v.label,
               v.funding && v.funding.balance > 0n
                 ? amount(v.funding.balance, v.funding.token.decimals, v.funding.token.symbol)
-                : (recordAmount(v.record, facts.token.decimals) ?? ""),
+                : recordAmount(v.record, facts.token.decimals) ?? "",
               requestLine(v) ?? "",
               when(v.record.startTime),
             ]),

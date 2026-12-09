@@ -3,7 +3,7 @@
  * recovery account, this account's OxideAccount, can send what it holds to any Ethereum address.
  */
 import { randomBytes } from "node:crypto"
-import { escrowERC20RecoveryDigest } from "@oxide/l1-contracts"
+import { escrowERC20RecoveryDigest } from "@obsidion/l1-contracts/escrow.js"
 import { createWalletClient, http, type Address, type Hex } from "viem"
 import { privateKeyToAccount } from "viem/accounts"
 import {

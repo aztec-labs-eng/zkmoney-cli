@@ -1,6 +1,6 @@
 {
   "name": "@obsidion/zkmoney-cli",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "bin": {
@@ -21,11 +21,14 @@
     "@aztec-labs/pxe": "v6.0.0",
     "@aztec-labs/stdlib": "v6.0.0",
     "@noble/curves": "^1.7.0",
+    "@obsidion/app-client": "workspace:*",
     "@obsidion/config-client": "workspace:*",
     "@obsidion/contracts": "workspace:*",
     "@obsidion/core": "workspace:*",
     "@obsidion/front-core": "workspace:*",
+    "@obsidion/l1-contracts": "workspace:*",
     "@obsidion/sdk": "workspace:*",
+    "@obsidion/wallet-features": "workspace:*",
     "@oxide/l1-contracts": "workspace:*",
     "@oxide/oxide-client": "workspace:*",
     "@oxide/oxide-lib": "workspace:*",
