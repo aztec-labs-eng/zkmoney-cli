@@ -89,7 +89,7 @@ describe("vouchers", () => {
   it("counts a creator not yet subscribed as holding the whole allowance, as the web wallet does", () => {
     expect(allowanceCovers(notSubscribed, 2)).toBe(true)
     expect(usesAfter({ state: notSubscribed, left: 100 }, true)).toBe(98)
-    expect(allowanceLine(notSubscribed)).toMatch(/100 sponsored transactions/)
+    expect(allowanceLine(notSubscribed)).toBe("100, opens on the first sponsored transaction")
   })
 
   it("spends one use for the link and one for its voucher", () => {

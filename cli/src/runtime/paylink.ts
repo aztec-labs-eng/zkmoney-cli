@@ -15,7 +15,6 @@ import {
 } from "@obsidion/core/constants"
 import {
   allowanceCovers,
-  deriveAllowanceState,
   isPaylinkInRefundWindow,
   linkIdFor,
   loadRecords,
@@ -27,7 +26,6 @@ import {
   type LinkFacts,
   type PaylinkStatusKind,
   type PaylinkTransaction,
-  type SponsoredAllowanceState,
   type TokenInTxService,
   type TransactionStatus,
 } from "../frontCore.ts"
@@ -44,7 +42,6 @@ import {
   type PaylinkNoteView,
   type PaylinkParams,
   type TokenService,
-  readClaimFpcAllowance,
 } from "@obsidion/sdk"
 import { fail } from "../output.ts"
 import type { Runtime } from "./boot.ts"
@@ -55,6 +52,8 @@ import { networkIdOf } from "./sync.ts"
 import { parseSendAmount, refuseInterrupted, sponsorOrFail } from "./send.ts"
 import { claimSponsorRail, noteSubscribed, RAIL_REGISTERED, RAIL_VOUCHER } from "./sponsor.ts"
 import { requireTeeSigner } from "./tee.ts"
+import { readAllowance, allowanceLine, type Allowance } from "./allowance.ts"
+export { readAllowance, allowanceLine, type Allowance } from "./allowance.ts"
 
 export const PAYLINK_KIND = "paylink"
 /** Entered by gift alone: one sponsored claim the creator handed the link's escrow. */
@@ -223,62 +222,16 @@ export interface PaylinkRecord {
   outcome: "mined" | "submitted"
 }
 
-/** What the creator's sponsored allowance on the registered rail holds, as the read shows it. */
-export interface Allowance {
-  state: SponsoredAllowanceState
-  /** Sponsored transactions left after this one, when the read can say. */
-  left?: number
-}
-
-/** The registered rail's allowance for this account, read off its subscription notes. */
-export async function readAllowance(rt: Runtime): Promise<Allowance> {
-  const { sponsor } = await claimSponsorRail(rt, RAIL_REGISTERED)
-  const { account } = await rt.account()
-  const state = deriveAllowanceState(
-    await readClaimFpcAllowance(
-      rt.wallet,
-      sponsor.fpcAddress,
-      sponsor.fpcArtifact,
-      account.getAddress(),
-      sponsor.railId,
-    ),
-  )
-  return {
-    state,
-    left:
-      state.kind === "available"
-        ? state.available
-        : state.kind === "not-subscribed"
-        ? state.maxTx
-        : state.kind === "does-not-renew"
-        ? 0
-        : undefined,
-  }
-}
-
 /**
  * What the allowance holds once a link is made: the create spends one use, a subscribe included,
  * and its voucher one more. Undefined when the read cannot say, such as a stored zero that renews.
  */
-export function usesAfter(allowance: Allowance, voucher: boolean): number | undefined {
+export function usesAfter(
+  allowance: Pick<Allowance, "state" | "left">,
+  voucher: boolean,
+): number | undefined {
   if (allowance.left === undefined || allowance.state.kind === "renewal-unknown") return undefined
   return Math.max(0, allowance.left - (voucher ? 2 : 1))
-}
-
-/** Plain words for an allowance, for the output. */
-export function allowanceLine(state: SponsoredAllowanceState): string {
-  switch (state.kind) {
-    case "available":
-      return `${state.available} sponsored transaction${state.available === 1 ? "" : "s"} left${
-        state.renews ? " in this window" : ""
-      }`
-    case "not-subscribed":
-      return `${state.maxTx} sponsored transactions, opened by this account's first sponsored transaction`
-    case "renewal-unknown":
-      return `none stored; the window renews up to ${state.maxTx} on the next sponsored transaction`
-    case "does-not-renew":
-      return "none left, and the allowance does not renew"
-  }
 }
 
 /**

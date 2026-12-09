@@ -87,12 +87,15 @@ Each address takes DAI, USDC or USDT on mainnet (TST on testnet), once. Anything
 ## Reading state
 
 ```sh
-zkmoney balance                 # one sync, then the private balance
+zkmoney balance                 # one sync, then the private balance and the sponsored uses left
+zkmoney account allowance       # the sponsored allowance: uses left, most per window, when it refills
 zkmoney txs [-n 20] [--sent|--received] [--full]
 zkmoney watch [--interval 15] [--once]   # a line per balance change, receive, send
 ```
 
 `watch` polls; a payment shows within one interval plus block time. Keep only one long-running `watch` per account.
+
+Every send, withdrawal, bridge, paylink and deposit address is paid for by the deployment's ClaimFPC out of the account's allowance on the registered rail: on mainnet 100 sponsored transactions per window of 1 day. `account allowance` reads it and sends nothing. Before the account's first sponsored transaction it reads "100, opens on the first sponsored transaction": that transaction subscribes the account and spends the first use. A window renews only once its uses run out: the first sponsored transaction after the window's day has passed starts a new one.
 
 ## Paying
 

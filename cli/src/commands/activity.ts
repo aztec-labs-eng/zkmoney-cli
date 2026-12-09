@@ -1,4 +1,5 @@
 import { Command } from "commander"
+import { allowanceLine, readAllowance } from "../runtime/allowance.ts"
 import type { Transaction } from "../frontCore.ts"
 import {
   amount,
@@ -58,10 +59,10 @@ function txRow(tx: Transaction, decimals: number, symbol: string, full: boolean)
         : BigInt(Math.round((tx.token?.amount ?? 0) * 10 ** decimals))
       const counterpart =
         tx.action === "send"
-          ? (who.toTag ?? who.to ?? "")
+          ? who.toTag ?? who.to ?? ""
           : who.from && !who.from.startsWith("0x")
-            ? who.from
-            : (tx.senderL2Address ?? who.from ?? "")
+          ? who.from
+          : tx.senderL2Address ?? who.from ?? ""
       return [
         when(tx.timestamp),
         tx.action,
@@ -114,10 +115,12 @@ export function balanceCommand(): Command {
         if (balance === undefined)
           fail("the balance could not be read", "the node may be behind; try again")
         const head = await rt.node.getBlockNumber()
+        const allowance = await readAllowance(rt).catch(() => undefined)
         print(
           fields([
             ["Balance", amount(balance, sync.token.decimals, sync.token.symbol)],
             ["As of", `block ${head}, ${time(Date.now())}`],
+            ["Sponsored uses", allowance ? allowanceLine(allowance.state) : "could not be read"],
           ]),
         )
       })

@@ -11,6 +11,7 @@ import { listFido2Devices } from "../keystore/fido2.ts"
 import { fail, fields, print, shorten } from "../output.ts"
 import { boot } from "../runtime/boot.ts"
 import { readIdentity } from "../runtime/identity.ts"
+import { allowanceFields, readAllowance } from "../runtime/allowance.ts"
 
 /** The web wallet's relying party for this profile, so a security-key account is shared with it. */
 export function rpIdFor(dir: string): string {
@@ -131,6 +132,20 @@ export function accountCommand(): Command {
             ["Tag", identity.tag ? `@${identity.tag}` : "not registered"],
           ]),
         )
+      } finally {
+        await rt.close()
+      }
+    })
+
+  cmd
+    .command("allowance")
+    .description(
+      "the account's sponsored transactions on the registered rail: left, most per window, when they refill; sends nothing",
+    )
+    .action(async (_opts: unknown, cmd: Command) => {
+      const rt = await boot(cmd.optsWithGlobals())
+      try {
+        print(fields(allowanceFields(await readAllowance(rt))))
       } finally {
         await rt.close()
       }
