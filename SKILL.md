@@ -139,7 +139,7 @@ zkmoney paylink claim <link>          # claims into this account
 zkmoney paylink cancel <id>           # refunds an unclaimed link, once its window allows
 ```
 
-A link carries a voucher by default when the creator's allowance covers it: one sponsored transaction, so an account without a tag can claim it. A link opens for claims about a minute after it is created, by chain time; `claim` says how long to wait.
+A link carries a voucher by default: one sponsored transaction from the creator's allowance, so an account without a tag can claim it. The link and its voucher take two of the allowance's uses; an account not yet subscribed holds the whole allowance, since the create subscribes it. When the voucher cannot be attached, `create` stops and says why, and makes nothing; `--no-voucher` makes the link without one. The output prints the sponsored uses left after the link. A link opens for claims about a minute after it is created, by chain time; `claim` says how long to wait.
 
 ## Contacts
 

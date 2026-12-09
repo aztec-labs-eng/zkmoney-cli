@@ -14,6 +14,8 @@ import {
   SECONDS_IN_A_DAY,
 } from "@obsidion/core/constants"
 import {
+  allowanceCovers,
+  deriveAllowanceState,
   isPaylinkInRefundWindow,
   linkIdFor,
   loadRecords,
@@ -25,6 +27,7 @@ import {
   type LinkFacts,
   type PaylinkStatusKind,
   type PaylinkTransaction,
+  type SponsoredAllowanceState,
   type TokenInTxService,
   type TransactionStatus,
 } from "../frontCore.ts"
@@ -41,7 +44,7 @@ import {
   type PaylinkNoteView,
   type PaylinkParams,
   type TokenService,
-  claimFpcSubscriptionUses,
+  readClaimFpcAllowance,
 } from "@obsidion/sdk"
 import { fail } from "../output.ts"
 import type { Runtime } from "./boot.ts"
@@ -215,30 +218,103 @@ export interface PaylinkRecord {
   untilClaimable: number
   /** Whether the link carries a sponsored transaction, so an account without a tag can claim it. */
   voucher?: boolean
+  /** Sponsored transactions the creator holds once the link and its voucher are spent, when known. */
+  usesLeft?: number
   outcome: "mined" | "submitted"
 }
 
-/**
- * Whether a link made now can carry a voucher: the deployment offers the voucher rail and this
- * account's sponsored uses cover both the create and the gift it spends. Never throws; a link
- * without a voucher is still a link.
- */
-export async function voucherAvailable(rt: Runtime): Promise<boolean> {
-  try {
-    await claimSponsorRail(rt, RAIL_VOUCHER)
-    const { sponsor } = await claimSponsorRail(rt, RAIL_REGISTERED)
-    const { account } = await rt.account()
-    const uses = await claimFpcSubscriptionUses(
+/** What the creator's sponsored allowance on the registered rail holds, as the read shows it. */
+export interface Allowance {
+  state: SponsoredAllowanceState
+  /** Sponsored transactions left after this one, when the read can say. */
+  left?: number
+}
+
+/** The registered rail's allowance for this account, read off its subscription notes. */
+export async function readAllowance(rt: Runtime): Promise<Allowance> {
+  const { sponsor } = await claimSponsorRail(rt, RAIL_REGISTERED)
+  const { account } = await rt.account()
+  const state = deriveAllowanceState(
+    await readClaimFpcAllowance(
       rt.wallet,
       sponsor.fpcAddress,
       sponsor.fpcArtifact,
       account.getAddress(),
       sponsor.railId,
-    )
-    return uses >= 2
-  } catch {
-    return false
+    ),
+  )
+  return {
+    state,
+    left:
+      state.kind === "available"
+        ? state.available
+        : state.kind === "not-subscribed"
+        ? state.maxTx
+        : state.kind === "does-not-renew"
+        ? 0
+        : undefined,
   }
+}
+
+/**
+ * What the allowance holds once a link is made: the create spends one use, a subscribe included,
+ * and its voucher one more. Undefined when the read cannot say, such as a stored zero that renews.
+ */
+export function usesAfter(allowance: Allowance, voucher: boolean): number | undefined {
+  if (allowance.left === undefined || allowance.state.kind === "renewal-unknown") return undefined
+  return Math.max(0, allowance.left - (voucher ? 2 : 1))
+}
+
+/** Plain words for an allowance, for the output. */
+export function allowanceLine(state: SponsoredAllowanceState): string {
+  switch (state.kind) {
+    case "available":
+      return `${state.available} sponsored transaction${state.available === 1 ? "" : "s"} left${
+        state.renews ? " in this window" : ""
+      }`
+    case "not-subscribed":
+      return `${state.maxTx} sponsored transactions, opened by this account's first sponsored transaction`
+    case "renewal-unknown":
+      return `none stored; the window renews up to ${state.maxTx} on the next sponsored transaction`
+    case "does-not-renew":
+      return "none left, and the allowance does not renew"
+  }
+}
+
+/**
+ * The voucher a link made now gifts, or why it cannot. The deployment must offer the voucher rail,
+ * and the creator's allowance must cover the create and the gift it spends: two uses. A creator not
+ * yet subscribed on the registered rail subscribes in the create batch and holds the whole
+ * allowance, as the web wallet counts it. A stored zero counts as none.
+ */
+export async function voucherDecision(
+  rt: Runtime,
+): Promise<
+  | { voucher: ClaimSponsorContext; allowance: Allowance }
+  | { voucher?: undefined; reason: string; allowance?: Allowance }
+> {
+  let voucher: ClaimSponsorContext
+  try {
+    voucher = (await claimSponsorRail(rt, RAIL_VOUCHER)).sponsor
+  } catch (err) {
+    if (err instanceof UnknownRailError)
+      return { reason: "this deployment's ClaimFPC offers no voucher rail" }
+    return { reason: `the voucher rail could not be read: ${(err as Error).message}` }
+  }
+  let allowance: Allowance
+  try {
+    allowance = await readAllowance(rt)
+  } catch (err) {
+    return { reason: `the sponsored allowance could not be read: ${(err as Error).message}` }
+  }
+  if (!allowanceCovers(allowance.state, 2))
+    return {
+      reason: `the sponsored allowance does not cover the link and its voucher (${allowanceLine(
+        allowance.state,
+      )})`,
+      allowance,
+    }
+  return { voucher, allowance }
 }
 
 export const newPaylinkId = () =>
@@ -272,11 +348,21 @@ export async function createPaylink(
       if (balance < amount.atomic) fail("the balance does not cover the link")
       const svc = await paylinkService(rt)
       const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag)
-      // A link matters more than the gift riding it: one the allowance cannot cover goes without.
-      const voucherRail =
-        input.voucher !== false && (await voucherAvailable(rt))
-          ? (await claimSponsorRail(rt, RAIL_VOUCHER).catch(() => undefined))?.sponsor
-          : undefined
+      // A voucher is asked for unless --no-voucher: one that cannot be attached stops the link.
+      let voucherRail: ClaimSponsorContext | undefined
+      let before: Allowance | undefined
+      if (input.voucher !== false) {
+        const decision = await voucherDecision(rt)
+        if (!decision.voucher)
+          fail(
+            `the link cannot carry a voucher: ${decision.reason}`,
+            "make it with --no-voucher, and the claimer then needs a registered tag",
+          )
+        voucherRail = decision.voucher
+        before = decision.allowance
+      } else {
+        before = await readAllowance(rt).catch(() => undefined)
+      }
       const chainNow = BigInt(await latestChainSeconds(rt))
       const windows = paylinkWindows(chainNow, windowSeconds, PAYLINK_GRACE_PERIOD_SECONDS)
       const operationId = nextOperationId("paylink-create")
@@ -310,8 +396,10 @@ export async function createPaylink(
       })
       const linkOfOperation = async () =>
         (await loadRecords(paylinks.where("operation", operationId.toLowerCase())))[0]
+      const usesLeft = before && usesAfter(before, voucherRail !== undefined)
       const base = {
         voucher: voucherRail !== undefined,
+        ...(usesLeft !== undefined ? { usesLeft } : {}),
         amountAtomic: amount.atomic.toString(),
         decimals: token.decimals,
         symbol: token.symbol,

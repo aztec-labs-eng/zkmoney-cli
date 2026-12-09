@@ -91,6 +91,12 @@ export function paylinkCommand(): Command {
                   : "no, the claimer needs a registered tag",
               ],
               ["Funding tx", record.txHash ? shorten(record.txHash, opts.full) : undefined],
+              [
+                "Sponsored uses",
+                record.usesLeft !== undefined
+                  ? `${record.usesLeft} left after this link`
+                  : "could not be read",
+              ],
             ]),
           )
           print("\nAnyone with the link can claim it; share it over a private channel.")

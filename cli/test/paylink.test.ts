@@ -3,11 +3,14 @@ import { DEFAULT_CONTRACTS, PAYLINK_CANCEL_MARGIN_SECONDS } from "@obsidion/core
 import type { PaylinkRecord } from "../src/frontCore.ts"
 import { encodePaylinkInline } from "@obsidion/sdk"
 import { describe, expect, it } from "vitest"
+import { allowanceCovers } from "../src/frontCore.ts"
 import {
+  allowanceLine,
   creatorAction,
   isEmailLink,
   linkUrl,
   parseLink,
+  usesAfter,
   walletOrigin,
 } from "../src/runtime/paylink.ts"
 
@@ -78,5 +81,28 @@ describe("creatorAction", () => {
   it("offers nothing without the refund material", () => {
     expect(creatorAction({ ...row, paylink: undefined }, now, "awaitingClaim")).toBeUndefined()
     expect(creatorAction(row, now, "awaitingClaim", "failed")).toBeUndefined()
+  })
+})
+
+describe("vouchers", () => {
+  const notSubscribed = { kind: "not-subscribed", maxTx: 100, renews: true } as const
+  it("counts a creator not yet subscribed as holding the whole allowance, as the web wallet does", () => {
+    expect(allowanceCovers(notSubscribed, 2)).toBe(true)
+    expect(usesAfter({ state: notSubscribed, left: 100 }, true)).toBe(98)
+    expect(allowanceLine(notSubscribed)).toMatch(/100 sponsored transactions/)
+  })
+
+  it("spends one use for the link and one for its voucher", () => {
+    const state = { kind: "available", available: 3, renews: true } as const
+    expect(usesAfter({ state, left: 3 }, true)).toBe(1)
+    expect(usesAfter({ state, left: 3 }, false)).toBe(2)
+    expect(allowanceCovers({ kind: "available", available: 1, renews: true }, 2)).toBe(false)
+  })
+
+  it("says nothing it cannot know about a stored zero that renews", () => {
+    const state = { kind: "renewal-unknown", maxTx: 100 } as const
+    expect(usesAfter({ state }, true)).toBeUndefined()
+    expect(allowanceCovers(state, 2)).toBe(false)
+    expect(allowanceLine({ kind: "does-not-renew" })).toMatch(/does not renew/)
   })
 })
