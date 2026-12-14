@@ -1,7 +1,7 @@
 import { WITHDRAW_RELAYER_TIP } from "@obsidion/core/constants";
 import type { Hex } from "viem";
-import type { Contact, WithdrawalRecord } from "../src/frontCore.ts";
 import { describe, expect, it } from "vitest";
+import type { Contact, WithdrawalRecord } from "../src/frontCore.ts";
 import { CliError } from "../src/output.ts";
 import {
 	matchL1Contact,
@@ -56,16 +56,16 @@ describe("parseWithdrawAsset", () => {
 
 describe("matchL1Contact", () => {
 	const book: Contact[] = [
-		{ name: "Alice", address: "0x" + "1".repeat(64), tag: "alice" },
+		{ name: "Alice", address: `0x${"1".repeat(64)}`, tag: "alice" },
 		{
 			name: "Ledger",
-			address: "0x" + "2".repeat(40),
+			address: `0x${"2".repeat(40)}`,
 			addressKind: "ethereum-l1",
 			l1Wallet: { provider: "manual", provenance: "saved-recipient" },
 		},
 		{
 			name: "Old",
-			address: "0x" + "3".repeat(40),
+			address: `0x${"3".repeat(40)}`,
 			addressKind: "ethereum-l1",
 			l1Wallet: {
 				provider: "manual",
@@ -76,7 +76,7 @@ describe("matchL1Contact", () => {
 	];
 
 	it("finds a live Ethereum contact by name only", () => {
-		expect(matchL1Contact(book, "ledger")?.address).toBe("0x" + "2".repeat(40));
+		expect(matchL1Contact(book, "ledger")?.address).toBe(`0x${"2".repeat(40)}`);
 		expect(matchL1Contact(book, "alice")).toBeUndefined();
 		expect(matchL1Contact(book, "old")).toBeUndefined();
 	});
@@ -95,7 +95,7 @@ const base: WithdrawalRecord = {
 	tokenDecimals: 18,
 	phase: "finalizing_l1",
 	startTime: 1_700_000_000_000,
-	l2TxHash: ("0x" + "0a".repeat(32)) as Hex,
+	l2TxHash: `0x${"0a".repeat(32)}` as Hex,
 	phaseEnteredAt: 1_700_000_000_000,
 };
 
@@ -114,7 +114,7 @@ describe("withdrawalSummary", () => {
 		const swap: WithdrawalRecord = {
 			...base,
 			swapOutput: "USDC",
-			swapEscrow: ("0x" + "4".repeat(40)) as Hex,
+			swapEscrow: `0x${"4".repeat(40)}` as Hex,
 			swapRelayerTip: (2n * 10n ** 18n).toString(),
 			swapEstimatedOut: "97600000",
 			swapOutputDecimals: 6,
@@ -125,6 +125,21 @@ describe("withdrawalSummary", () => {
 		expect(row(rows, "Receives")).toBe("about 97.60 USDC");
 		expect(row(rows, "To")).toBe("Ledger (0x0000…dEaD)");
 		expect(row(rows, "Escrow")).toBe("0x4444…4444");
+	});
+
+	it("shows an ETH estimate to the millionth", () => {
+		const rows = withdrawalSummary(
+			{
+				...base,
+				swapOutput: "ETH",
+				swapEscrow: `0x${"4".repeat(40)}` as Hex,
+				swapRelayerTip: (2n * 10n ** 18n).toString(),
+				swapEstimatedOut: (512_345n * 10n ** 9n).toString(),
+				swapOutputDecimals: 18,
+			},
+			{ now: base.startTime },
+		);
+		expect(row(rows, "Receives")).toBe("about 0.000512 ETH");
 	});
 
 	it("hides the breakdown when the record carries no fee", () => {

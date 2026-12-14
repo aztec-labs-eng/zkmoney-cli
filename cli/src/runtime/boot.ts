@@ -4,55 +4,54 @@
  * manifest. Commands that sign also unlock the account and build the TokenService.
  */
 import { join } from "node:path";
-import { createPXE, getPXEConfig } from "@aztec-labs/pxe/server";
-import type { PXE } from "@aztec-labs/pxe/server";
 import type { AztecNode } from "@aztec-labs/aztec.js/node";
+import type { PXE } from "@aztec-labs/pxe/server";
+import { createPXE, getPXEConfig } from "@aztec-labs/pxe/server";
+import type { ContractArtifact } from "@aztec-labs/stdlib/abi";
+import { AztecAddress } from "@aztec-labs/stdlib/aztec-address";
+import { createArtifactPinResolver } from "@obsidion/config-client";
+import { isAllZeroHex, loadOxideManifestTuple } from "@obsidion/core/oxide";
+import type { OxideEnvTuple } from "@obsidion/core/types";
 import {
-	createPublicClient,
-	http,
+	ContractService,
+	createClassArtifactResolver,
+	createNode,
+	getBroadcasterArtifact,
+	type Network,
+	NodeContractServiceStorage,
+	type ObsidionAccount,
+	ObsidionWallet,
+	type OxideTokenImmutables,
+	readNetworkId,
+	resolveInstanceArtifact,
+	TokenService,
+} from "@obsidion/sdk";
+import { OxidePortalContract } from "@oxide/l1-contracts/oxide_portal.js";
+import {
 	type Chain,
+	createPublicClient,
 	type Hex,
+	http,
 	type PublicClient,
 } from "viem";
 import { foundry, mainnet, sepolia } from "viem/chains";
-import { loadOxideManifestTuple } from "@obsidion/core/oxide";
-import { isAllZeroHex } from "@obsidion/core/oxide";
-import type { OxideEnvTuple } from "@obsidion/core/types";
-import { OxidePortalContract } from "@oxide/l1-contracts/oxide_portal.js";
+import { type CliConfig, type Flags, loadConfig } from "../config.ts";
 import {
-	ContractService,
-	NodeContractServiceStorage,
-	createClassArtifactResolver,
-	getBroadcasterArtifact,
-	resolveInstanceArtifact,
-	ObsidionWallet,
-	TokenService,
-	createNode,
-	readNetworkId,
-	type Network,
-	type ObsidionAccount,
-	type OxideTokenImmutables,
-} from "@obsidion/sdk";
-import {
-	createOxideTeeSignerSource,
+	type OxideRegistrationEnv,
 	oxideEnvFromTuple,
 	portalTokenImmutables,
 	resolveOxideAccountFactory,
-	type OxideRegistrationEnv,
 } from "../frontCore.ts";
-import { createArtifactPinResolver } from "@obsidion/config-client";
-import type { ContractArtifact } from "@aztec-labs/stdlib/abi";
-import { AztecAddress } from "@aztec-labs/stdlib/aztec-address";
-import { loadConfig, type CliConfig, type Flags } from "../config.ts";
 import { providerFor } from "../keystore/authenticator.ts";
 import {
 	rememberIdentity,
-	unlockAccount,
 	type UnlockedAccount,
+	unlockAccount,
 } from "../keystore/keystore.ts";
+import { fail, note } from "../output.ts";
 import { FileStorageAdapter } from "../storage.ts";
 import { resolverOperatorRecord } from "./resolverOperator.ts";
-import { fail, note } from "../output.ts";
+import { teeSigner } from "./tee.ts";
 
 export interface Runtime {
 	config: CliConfig;
@@ -163,14 +162,25 @@ function tokenImmutablesSource(l1: PublicClient, tuple: OxideEnvTuple) {
 				`no immutables are known for token ${token}; the manifest names ${tuple.l2Token}`,
 			);
 		immutables ??= portalTokenImmutables(portal, tuple.l2TokenImmutables);
-		immutables.catch(() => (immutables = undefined));
+		immutables.catch(() => {
+			immutables = undefined;
+		});
 		return immutables;
 	};
 }
 
-export async function boot(opts: Flags = {}): Promise<Runtime> {
-	const { config, network, node, tuple, l1, l1Chain } =
-		await bootReadOnly(opts);
+/** `make`, run on the first call and shared by every later one. */
+function once<T>(make: () => Promise<T>): () => Promise<T> {
+	let made: Promise<T> | undefined;
+	return () => {
+		made ??= make();
+		return made;
+	};
+}
+
+/** The PXE over this rollup's directory, and the wallet on it. */
+async function openWallet(read: ReadOnlyRuntime) {
+	const { config, network, node, tuple, l1 } = read;
 	const pxe = await createPXE(
 		node,
 		{
@@ -207,107 +217,89 @@ export async function boot(opts: Flags = {}): Promise<Runtime> {
 				},
 			),
 	});
-	const contractService = wallet.contractService;
-	const storage = new FileStorageAdapter(storagePath(config));
+	return { pxe, wallet, resolveClassArtifact };
+}
 
-	let envPromise: Promise<OxideRegistrationEnv> | undefined;
-	let accountPromise:
-		| Promise<{ unlocked: UnlockedAccount; account: ObsidionAccount }>
-		| undefined;
-	let tokenPromise: Promise<TokenService> | undefined;
+async function registrationEnv(rt: Runtime): Promise<OxideRegistrationEnv> {
+	const claimFpc = rt.config.claimFpcAddress.value;
+	if (!claimFpc)
+		fail(
+			"the config profile carries no claimFpc address, so nothing can sponsor this account's transactions",
+		);
+	return oxideEnvFromTuple(rt.tuple, {
+		resolverOperator: (await resolverOperatorRecord(rt)).owner,
+		l1ChainId: rt.config.l1ChainId,
+		accountFactory: resolveOxideAccountFactory({ tuple: rt.tuple }),
+		namePortalRecipient: claimFpc as Hex,
+	});
+}
 
+/** Unlocks the keystore's account and keeps the account file on the address this rollup derives. */
+async function unlock({
+	config,
+	wallet,
+}: Pick<Runtime, "config" | "wallet">): Promise<{
+	unlocked: UnlockedAccount;
+	account: ObsidionAccount;
+}> {
+	const unlocked = await unlockAccount(config.home, config.dir);
+	const account = await wallet.getObsidionAccountWallet(
+		unlocked.masterSecret,
+		providerFor(unlocked.authenticator),
+		{ register: true },
+	);
+	const l2Address = account.getAddress().toString();
+	const known = unlocked.file.identity;
+	if (known?.l2Address && known.l2Address !== l2Address) {
+		if (known.rollupVersion === config.rollupVersion)
+			fail(
+				`the account file says ${known.l2Address} but the keys derive ${l2Address}`,
+				"the passkey or master secret changed; restore the original account file",
+			);
+		// The same keys derive another address on another rollup; the file follows this one.
+		note(
+			`note: on rollup ${config.rollupVersion} this account is ${l2Address}`,
+		);
+	}
+	if (
+		known?.l2Address !== l2Address ||
+		known.rollupVersion !== config.rollupVersion
+	)
+		rememberIdentity(config.home, config.dir, {
+			l2Address,
+			rollupVersion: config.rollupVersion,
+		});
+	return { unlocked, account };
+}
+
+/** The token service, co-signed by the enclave. It rejects when the enclave cannot be reached. */
+async function openTokenService(rt: Runtime): Promise<TokenService> {
+	const { account } = await rt.account();
+	const service = await TokenService.create(rt.wallet, account);
+	service.setTeeSigner(await teeSigner(rt));
+	return service;
+}
+
+export async function boot(opts: Flags = {}): Promise<Runtime> {
+	const read = await bootReadOnly(opts);
+	const { pxe, wallet, resolveClassArtifact } = await openWallet(read);
 	const runtime: Runtime = {
-		config,
-		network,
-		node,
+		...read,
 		pxe,
 		wallet,
-		contractService,
-		tuple,
-		l1,
-		l1Chain,
-		storage,
+		contractService: wallet.contractService,
+		storage: new FileStorageAdapter(storagePath(read.config)),
 		broadcasterArtifact: (address) =>
 			resolveInstanceArtifact(
-				node,
+				read.node,
 				AztecAddress.fromStringUnsafe(address),
 				getBroadcasterArtifact,
 				resolveClassArtifact,
 			),
-		env() {
-			envPromise ??= (async () => {
-				const claimFpc = config.claimFpcAddress.value;
-				if (!claimFpc)
-					fail(
-						"the config profile carries no claimFpc address, so nothing can sponsor this account's transactions",
-					);
-				const resolverOperator = (await resolverOperatorRecord(runtime)).owner;
-				return oxideEnvFromTuple(tuple, {
-					resolverOperator,
-					l1ChainId: config.l1ChainId,
-					accountFactory: resolveOxideAccountFactory({ tuple }),
-					namePortalRecipient: claimFpc as Hex,
-				});
-			})();
-			return envPromise;
-		},
-		account() {
-			accountPromise ??= (async () => {
-				const unlocked = await unlockAccount(config.home, config.dir);
-				const provider = providerFor(unlocked.authenticator);
-				const account = await wallet.getObsidionAccountWallet(
-					unlocked.masterSecret,
-					provider,
-					{
-						register: true,
-					},
-				);
-				const l2Address = account.getAddress().toString();
-				const known = unlocked.file.identity;
-				if (known?.l2Address && known.l2Address !== l2Address) {
-					if (known.rollupVersion === config.rollupVersion)
-						fail(
-							`the account file says ${known.l2Address} but the keys derive ${l2Address}`,
-							"the passkey or master secret changed; restore the original account file",
-						);
-					// The same keys derive another address on another rollup; the file follows this one.
-					note(
-						`note: on rollup ${config.rollupVersion} this account is ${l2Address}`,
-					);
-				}
-				if (
-					known?.l2Address !== l2Address ||
-					known.rollupVersion !== config.rollupVersion
-				)
-					rememberIdentity(config.home, config.dir, {
-						l2Address,
-						rollupVersion: config.rollupVersion,
-					});
-				return { unlocked, account };
-			})();
-			return accountPromise;
-		},
-		tokenService() {
-			tokenPromise ??= (async () => {
-				const { account } = await runtime.account();
-				const service = await TokenService.create(wallet, account);
-				const tee = createOxideTeeSignerSource({
-					l1RpcUrl: config.l1RpcUrl.value,
-					l1Chain,
-					getTuple: () => tuple,
-					oxideClient: () => contractService.getOxideClient() ?? undefined,
-				});
-				const signer = await tee.load();
-				if (!signer)
-					note(
-						"note: the attested co-signer is not reachable; operations that need it will fail",
-					);
-				else service.setTeeSigner(signer);
-				return service;
-			})();
-			return tokenPromise;
-		},
-		async close() {
+		env: once(() => registrationEnv(runtime)),
+		account: once(() => unlock(runtime)),
+		tokenService: once(() => openTokenService(runtime)),
+		close: async () => {
 			await pxe.stop?.();
 		},
 	};

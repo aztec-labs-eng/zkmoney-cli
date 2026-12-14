@@ -1,12 +1,13 @@
 /** The account's addresses on both layers, and whether its L1 account holds a name. */
+
+import { isAllZeroHex } from "@obsidion/core/oxide";
+import { readNameOf } from "@obsidion/l1-contracts/name_registry.js";
 import type { Hex } from "viem";
 import {
 	createOxideL1Reader,
 	deriveBootstrapKey,
 	resolveOxideAccountFactory,
 } from "../frontCore.ts";
-import { readNameOf } from "@obsidion/l1-contracts/name_registry.js";
-import { isAllZeroHex } from "@obsidion/core/oxide";
 import type { Runtime } from "./boot.ts";
 
 export interface Identity {

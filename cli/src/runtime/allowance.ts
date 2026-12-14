@@ -13,9 +13,10 @@ import {
 } from "../frontCore.ts";
 import { when } from "../output.ts";
 import type { Runtime } from "./boot.ts";
-import { RAIL_REGISTERED, claimSponsorRail } from "./sponsor.ts";
+import { bigMax } from "./depositFacts.ts";
+import { claimSponsorRail, RAIL_REGISTERED } from "./sponsor.ts";
 
-/** What the creator's sponsored allowance on the registered rail holds, as the read shows it. */
+/** What the account's sponsored allowance on the registered rail holds, as the read shows it. */
 export interface Allowance {
 	state: SponsoredAllowanceState;
 	/** Sponsored transactions left, when the read can say. */
@@ -45,10 +46,7 @@ export async function readAllowance(rt: Runtime): Promise<Allowance> {
 	const notes = read.subscribed
 		? await readClaimFpcSubscriptionNotes(...args).catch(() => [])
 		: [];
-	const refilledAt = notes.reduce(
-		(max, n) => (n.refilledAt > max ? n.refilledAt : max),
-		0n,
-	);
+	const refilledAt = notes.reduce((max, n) => bigMax(max, n.refilledAt), 0n);
 	return {
 		state,
 		left: allowanceLeft(state),
@@ -77,10 +75,11 @@ export function allowanceLeft(
 /** Plain words for an allowance, for the output. */
 export function allowanceLine(state: SponsoredAllowanceState): string {
 	switch (state.kind) {
-		case "available":
-			return `${state.available} sponsored transaction${state.available === 1 ? "" : "s"} left${
-				state.renews ? " in this window" : ""
-			}`;
+		case "available": {
+			const plural = state.available === 1 ? "" : "s";
+			const window = state.renews ? " in this window" : "";
+			return `${state.available} sponsored transaction${plural} left${window}`;
+		}
 		case "not-subscribed":
 			return `${state.maxTx}, opens on the first sponsored transaction`;
 		case "renewal-unknown":
@@ -90,12 +89,11 @@ export function allowanceLine(state: SponsoredAllowanceState): string {
 	}
 }
 
-const span = (seconds: number) =>
-	seconds % 86_400 === 0
-		? `${seconds / 86_400} day${seconds === 86_400 ? "" : "s"}`
-		: seconds % 3_600 === 0
-			? `${seconds / 3_600} h`
-			: `${seconds} s`;
+function span(seconds: number): string {
+	if (seconds % 86_400 === 0)
+		return `${seconds / 86_400} day${seconds === 86_400 ? "" : "s"}`;
+	return seconds % 3_600 === 0 ? `${seconds / 3_600} h` : `${seconds} s`;
+}
 
 /**
  * When a spent window renews. The ClaimFPC refills on the first sponsored transaction that finds the
@@ -107,13 +105,11 @@ export function refillLine(allowance: Allowance): string {
 		return "never: this allowance is the only one";
 	const per = `back to ${allowance.maxTx}, every ${span(allowance.refillPeriod)}`;
 	if (allowance.refilledAt === undefined) return per;
-	const due = allowance.refilledAt + allowance.refillPeriod;
-	return `${per}; once the uses run out, the first sponsored transaction after ${when(
-		due * 1000,
-	)} renews it`;
+	const due = (allowance.refilledAt + allowance.refillPeriod) * 1000;
+	return `${per}; once the uses run out, the first sponsored transaction after ${when(due)} renews it`;
 }
 
-/** The lines `account allowance` and `balance` print. */
+/** The lines `account allowance` prints. */
 export function allowanceFields(
 	allowance: Allowance,
 ): [string, string | undefined][] {

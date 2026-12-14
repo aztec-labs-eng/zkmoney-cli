@@ -6,6 +6,16 @@ export const shorten = (value: string, full = false): string =>
 		? value
 		: `${value.slice(0, 6)}…${value.slice(-4)}`;
 
+/** `shorten` for a value that may be absent, which stays absent. */
+export const shortenIf = (
+	value: string | undefined,
+	full = false,
+): string | undefined => (value ? shorten(value, full) : undefined);
+
+/** A hex identifier shortened; a name or a tag as it is. */
+export const shortenHex = (value: string, full = false): string =>
+	value.startsWith("0x") ? shorten(value, full) : value;
+
 export function amount(
 	atomic: bigint,
 	decimals: number,
@@ -37,11 +47,12 @@ export const when = (ms: number): string => {
 	const d = new Date(ms);
 	const today = new Date();
 	const sameDay = d.toDateString() === today.toDateString();
-	return sameDay
-		? time(ms)
-		: d.toLocaleDateString(undefined, { day: "numeric", month: "short" }) +
-				" " +
-				time(ms);
+	if (sameDay) return time(ms);
+	const day = d.toLocaleDateString(undefined, {
+		day: "numeric",
+		month: "short",
+	});
+	return `${day} ${time(ms)}`;
 };
 
 /** Two-column list: labels padded to the widest one. */
@@ -58,17 +69,17 @@ export function table(rows: string[][], header?: string[]): string {
 	const all = header ? [header, ...rows] : rows;
 	const widths: number[] = [];
 	for (const row of all)
-		row.forEach(
-			(cell, i) => (widths[i] = Math.max(widths[i] ?? 0, cell.length)),
-		);
+		for (const [i, cell] of row.entries())
+			widths[i] = Math.max(widths[i] ?? 0, cell.length);
 	const numeric = (s: string) => /^[+-]?[\d,]+(\.\d+)?( [A-Z]+)?$/.test(s);
 	const line = (row: string[]) =>
 		row
-			.map((cell, i) =>
-				numeric(cell) && !(header && row === header)
-					? cell.padStart(widths[i]!)
-					: cell.padEnd(widths[i]!),
-			)
+			.map((cell, i) => {
+				const width = widths[i] ?? 0;
+				return numeric(cell) && row !== header
+					? cell.padStart(width)
+					: cell.padEnd(width);
+			})
 			.join("  ")
 			.trimEnd();
 	const out = all.map(line);
@@ -88,6 +99,10 @@ export class CliError extends Error {
 export function fail(message: string, hint?: string): never {
 	throw new CliError(message, hint);
 }
+
+/** What went wrong, in the thrower's words. */
+export const errorMessage = (err: unknown): string =>
+	err instanceof Error ? err.message : String(err);
 
 type Failure = {
 	name?: string;
@@ -120,10 +135,21 @@ export function rpcRefusal(err: unknown): string | undefined {
 	return undefined;
 }
 
+/** A console warning's arguments as one line: an error gives its own first line, not its dump. */
+export function warningLine(args: readonly unknown[]): string {
+	const brief = (value: unknown): string => {
+		if (!(value instanceof Error)) return String(value);
+		const { shortMessage } = value as { shortMessage?: unknown };
+		if (typeof shortMessage === "string") return shortMessage;
+		return value.message.split("\n")[0] || value.name;
+	};
+	return args.map(brief).join(" ");
+}
+
 export function print(text: string): void {
-	process.stdout.write(text.endsWith("\n") ? text : text + "\n");
+	process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
 }
 
 export function note(text: string): void {
-	process.stderr.write(text.endsWith("\n") ? text : text + "\n");
+	process.stderr.write(text.endsWith("\n") ? text : `${text}\n`);
 }

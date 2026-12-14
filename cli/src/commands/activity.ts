@@ -1,167 +1,275 @@
 import { Command } from "commander";
-import { allowanceLine, readAllowance } from "../runtime/allowance.ts";
-import type { Transaction } from "../frontCore.ts";
+import type {
+	PaylinkTransaction,
+	TokenTransaction,
+	Transaction,
+} from "../frontCore.ts";
 import {
 	amount,
+	errorMessage,
 	fail,
 	fields,
 	note,
 	print,
 	rpcRefusal,
 	shorten,
+	shortenHex,
 	signed,
 	table,
 	time,
 	when,
 } from "../output.ts";
-import { boot, type Runtime } from "../runtime/boot.ts";
+import { allowanceLine, readAllowance } from "../runtime/allowance.ts";
+import type { Runtime } from "../runtime/boot.ts";
 import { syncDeposits } from "../runtime/deposits.ts";
 import { openSync, type SyncHandle } from "../runtime/sync.ts";
+import { pollMs, withRuntime } from "./shared.ts";
 
-type Globals = {
-	home?: string;
-	profile?: string;
-	nodeUrl?: string;
-	l1Rpc?: string;
-};
+/** Deposits are claimed before each pass, but a failed check must not hide the balance itself. */
+async function claimDeposits(rt: Runtime): Promise<void> {
+	try {
+		const claimed = await syncDeposits(rt);
+		if (claimed.failed)
+			note(
+				`note: ${claimed.failed} deposit claim(s) failed; they will be retried`,
+			);
+	} catch (err) {
+		note(
+			`note: deposits were not checked: ${rpcRefusal(err) ?? errorMessage(err)}`,
+		);
+	}
+}
 
+/** Runs `run` over the account's chain view, each of whose ticks claims deposits first. */
 async function withSync<T>(
 	cmd: Command,
 	run: (rt: Runtime, sync: SyncHandle) => Promise<T>,
 ): Promise<T> {
-	const rt = await boot(cmd.optsWithGlobals<Globals>());
-	let sync: SyncHandle | undefined;
-	try {
-		sync = await openSync(rt);
-		const handle = sync;
-		const tick = handle.tick.bind(handle);
-		// Deposits are claimed on each tick, but a failed check must not hide the balance itself.
-		handle.tick = async () => {
-			try {
-				const claimed = await syncDeposits(rt);
-				if (claimed.failed)
-					note(
-						`note: ${claimed.failed} deposit claim(s) failed; they will be retried`,
-					);
-			} catch (err) {
-				note(
-					`note: deposits were not checked: ${rpcRefusal(err) ?? (err as Error).message}`,
-				);
-			}
-			await tick();
-		};
-		return await run(rt, handle);
-	} finally {
-		sync?.stop();
-		await rt.close();
-	}
+	return withRuntime(cmd, async (rt) => {
+		const sync = await openSync(rt);
+		try {
+			return await run(rt, {
+				...sync,
+				tick: async () => {
+					await claimDeposits(rt);
+					await sync.tick();
+				},
+			});
+		} finally {
+			sync.stop();
+		}
+	});
+}
+
+interface RowStyle {
+	decimals: number;
+	symbol: string;
+	full: boolean;
+}
+
+/** A display amount in the token's base units. */
+const toAtomic = (human: number, decimals: number): bigint =>
+	BigInt(Math.round(human * 10 ** decimals));
+
+/** Who a transfer went to or came from: a tag where the row has one, else the address. */
+function counterpart(tx: TokenTransaction): string {
+	if (tx.action === "send")
+		return (tx as { toTag?: string }).toTag ?? tx.to ?? "";
+	if (tx.from && !tx.from.startsWith("0x")) return tx.from;
+	return tx.senderL2Address ?? tx.from ?? "";
+}
+
+function transferRow(tx: TokenTransaction, style: RowStyle): string[] {
+	const sent = tx.action === "send";
+	// The exact figure when the row has one, else its display amount.
+	const atomic = tx.amountAtomic
+		? BigInt(tx.amountAtomic)
+		: toAtomic(tx.token?.amount ?? 0, style.decimals);
+	return [
+		when(tx.timestamp),
+		tx.action,
+		signed(sent ? -atomic : atomic, style.decimals, style.symbol),
+		`${sent ? "to" : "from"} ${shortenHex(counterpart(tx), style.full)}`,
+		shorten(tx.txHash, style.full),
+		tx.status,
+	];
+}
+
+/**
+ * A link's row. The stored action words predate direct links; what the row did is the create, the
+ * claim, or the creator taking an unclaimed link back.
+ */
+function linkRow(tx: PaylinkTransaction, style: RowStyle): string[] {
+	const created = tx.action === "Pay To Email";
+	const claimed = tx.action === "Claim With Email";
+	const atomic = tx.token
+		? toAtomic(tx.token.amount, style.decimals)
+		: undefined;
+	const outcome = (): string => {
+		if (created && tx.isRefunded) return "cancelled";
+		return created && tx.isClaimed ? "claimed" : tx.status;
+	};
+	return [
+		when(tx.timestamp),
+		created ? "paylink" : claimed ? "claimed" : "reclaimed",
+		atomic === undefined
+			? ""
+			: signed(created ? -atomic : atomic, style.decimals, style.symbol),
+		tx.memo ?? "",
+		shorten(tx.txHash, style.full),
+		outcome(),
+	];
 }
 
 /** One line per history row: when, what, how much, who, hash, status. */
-function txRow(
-	tx: Transaction,
-	decimals: number,
-	symbol: string,
-	full: boolean,
-): string[] {
-	const who = (tx as { toTag?: string; to?: string; from?: string }) ?? {};
+function txRow(tx: Transaction, style: RowStyle): string[] {
 	switch (tx.action) {
 		case "send":
-		case "receive": {
-			const atomic = tx.amountAtomic
-				? BigInt(tx.amountAtomic)
-				: BigInt(Math.round((tx.token?.amount ?? 0) * 10 ** decimals));
-			const counterpart =
-				tx.action === "send"
-					? (who.toTag ?? who.to ?? "")
-					: who.from && !who.from.startsWith("0x")
-						? who.from
-						: (tx.senderL2Address ?? who.from ?? "");
-			return [
-				when(tx.timestamp),
-				tx.action,
-				signed(tx.action === "send" ? -atomic : atomic, decimals, symbol),
-				`${tx.action === "send" ? "to" : "from"} ${
-					counterpart.startsWith("0x")
-						? shorten(counterpart, full)
-						: counterpart
-				}`,
-				shorten(tx.txHash, full),
-				tx.status,
-			];
-		}
+		case "receive":
+			return transferRow(tx, style);
 		case "Pay To Email":
 		case "Claim With Email":
 		case "Claim Back":
 		case "Refunded":
-		case "Claimed": {
-			// The stored action words predate direct links; what the row did is the create, the claim, or
-			// the creator taking an unclaimed link back.
-			const created = tx.action === "Pay To Email";
-			const kind = created
-				? "paylink"
-				: tx.action === "Claim With Email"
-					? "claimed"
-					: "reclaimed";
-			const atomic = tx.token
-				? BigInt(Math.round(tx.token.amount * 10 ** decimals))
-				: undefined;
-			return [
-				when(tx.timestamp),
-				kind,
-				atomic === undefined
-					? ""
-					: signed(created ? -atomic : atomic, decimals, symbol),
-				tx.memo ?? "",
-				shorten(tx.txHash, full),
-				created && tx.isRefunded
-					? "cancelled"
-					: created && tx.isClaimed
-						? "claimed"
-						: tx.status,
-			];
-		}
+		case "Claimed":
+			return linkRow(tx, style);
 		default:
 			return [
 				when(tx.timestamp),
 				tx.action,
 				"",
 				tx.description ?? "",
-				shorten(tx.txHash, full),
+				shorten(tx.txHash, style.full),
 				tx.status,
 			];
 	}
 }
 
+const styleOf = (sync: SyncHandle, full?: boolean): RowStyle => ({
+	decimals: sync.token.decimals,
+	symbol: sync.token.symbol,
+	full: !!full,
+});
+
+async function balance(_opts: unknown, cmd: Command): Promise<void> {
+	await withSync(cmd, async (rt, sync) => {
+		await sync.tick();
+		const held = await sync.readBalance();
+		if (held === undefined)
+			fail(
+				"the balance could not be read",
+				"the node may be behind; try again",
+			);
+		const head = await rt.node.getBlockNumber();
+		const allowance = await readAllowance(rt).catch(() => undefined);
+		print(
+			fields([
+				["Balance", amount(held, sync.token.decimals, sync.token.symbol)],
+				["As of", `block ${head}, ${time(Date.now())}`],
+				[
+					"Sponsored uses",
+					allowance ? allowanceLine(allowance.state) : "could not be read",
+				],
+			]),
+		);
+	});
+}
+
+async function txs(
+	opts: { limit: string; sent?: boolean; received?: boolean; full?: boolean },
+	cmd: Command,
+): Promise<void> {
+	await withSync(cmd, async (_rt, sync) => {
+		await sync.tick();
+		const rows = (await sync.list())
+			.filter((t) => !opts.sent || t.action === "send")
+			.filter((t) => !opts.received || t.action === "receive")
+			.slice(0, Number(opts.limit));
+		if (!rows.length) return print("No transactions yet.");
+		const style = styleOf(sync, opts.full);
+		print(table(rows.map((t) => txRow(t, style))));
+	});
+}
+
+/** Prints each balance change and each row's new status once; the first call only takes stock of the rows. */
+function watchReporter(sync: SyncHandle, style: RowStyle) {
+	const seen = new Set<string>();
+	let lastBalance: bigint | undefined;
+	const reportBalance = async () => {
+		const held = await sync.readBalance();
+		if (held === undefined || held === lastBalance) return;
+		const delta =
+			lastBalance === undefined
+				? ""
+				: `  (${signed(held - lastBalance, style.decimals, style.symbol)})`;
+		print(
+			`${time(Date.now())}  balance  ${amount(held, style.decimals, style.symbol)}${delta}`,
+		);
+		lastBalance = held;
+	};
+	return async (first: boolean) => {
+		await reportBalance();
+		const rows = (await sync.list()).sort((a, b) => a.timestamp - b.timestamp);
+		for (const tx of rows) {
+			const key = `${rowKey(tx)}:${tx.status}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			if (first) continue;
+			const [, action, value, who, hash, status] = txRow(tx, style);
+			print(
+				`${time(Date.now())}  ${action.padEnd(8)} ${value} ${who}  ${hash}  ${status}`,
+			);
+		}
+	};
+}
+
+/**
+ * What `watch` tells rows apart by: the tx hash, or the row's own id for a tx's later transfers,
+ * which the scan files under `<hash>:<n>`.
+ */
+const rowKey = (tx: Transaction): string =>
+	tx.id.toLowerCase().startsWith(`${tx.txHash.toLowerCase()}:`)
+		? tx.id
+		: tx.txHash;
+
+/** Runs `tick` every `intervalMs` until the process is told to stop. */
+function untilInterrupted(tick: () => void, intervalMs: number): Promise<void> {
+	return new Promise<void>((resolve) => {
+		const timer = setInterval(tick, intervalMs);
+		const stop = () => {
+			clearInterval(timer);
+			resolve();
+		};
+		process.once("SIGINT", stop);
+		process.once("SIGTERM", stop);
+	});
+}
+
+async function watch(
+	opts: { interval: string; once?: boolean; full?: boolean },
+	cmd: Command,
+): Promise<void> {
+	await withSync(cmd, async (_rt, sync) => {
+		const report = watchReporter(sync, styleOf(sync, opts.full));
+		await sync.tick();
+		await report(true);
+		if (opts.once) return;
+		print(`watching every ${opts.interval}s, Ctrl-C to stop`);
+		await untilInterrupted(() => {
+			sync
+				.tick()
+				.then(() => report(false))
+				.catch((err: unknown) =>
+					print(`${time(Date.now())}  sync failed: ${errorMessage(err)}`),
+				);
+		}, pollMs(opts.interval));
+	});
+}
+
 export function balanceCommand(): Command {
 	return new Command("balance")
 		.description("the private balance, after one sync")
-		.action(async (_opts: unknown, cmd: Command) => {
-			await withSync(cmd, async (rt, sync) => {
-				await sync.tick();
-				const balance = await sync.readBalance();
-				if (balance === undefined)
-					fail(
-						"the balance could not be read",
-						"the node may be behind; try again",
-					);
-				const head = await rt.node.getBlockNumber();
-				const allowance = await readAllowance(rt).catch(() => undefined);
-				print(
-					fields([
-						[
-							"Balance",
-							amount(balance, sync.token.decimals, sync.token.symbol),
-						],
-						["As of", `block ${head}, ${time(Date.now())}`],
-						[
-							"Sponsored uses",
-							allowance ? allowanceLine(allowance.state) : "could not be read",
-						],
-					]),
-				);
-			});
-		});
+		.action(balance);
 }
 
 export function txsCommand(): Command {
@@ -171,35 +279,7 @@ export function txsCommand(): Command {
 		.option("--sent", "sends only")
 		.option("--received", "receives only")
 		.option("--full", "print full addresses and hashes")
-		.action(
-			async (
-				opts: {
-					limit: string;
-					sent?: boolean;
-					received?: boolean;
-					full?: boolean;
-				},
-				cmd: Command,
-			) => {
-				await withSync(cmd, async (_rt, sync) => {
-					await sync.tick();
-					let rows = (await sync.list()).sort(
-						(a, b) => b.timestamp - a.timestamp,
-					);
-					if (opts.sent) rows = rows.filter((t) => t.action === "send");
-					if (opts.received) rows = rows.filter((t) => t.action === "receive");
-					rows = rows.slice(0, Number(opts.limit));
-					if (!rows.length) return print("No transactions yet.");
-					print(
-						table(
-							rows.map((t) =>
-								txRow(t, sync.token.decimals, sync.token.symbol, !!opts.full),
-							),
-						),
-					);
-				});
-			},
-		);
+		.action(txs);
 }
 
 export function watchCommand(): Command {
@@ -210,71 +290,5 @@ export function watchCommand(): Command {
 		.option("--interval <seconds>", "seconds between checks", "15")
 		.option("--once", "sync once, print what changed, exit")
 		.option("--full", "print full addresses and hashes")
-		.action(
-			async (
-				opts: { interval: string; once?: boolean; full?: boolean },
-				cmd: Command,
-			) => {
-				await withSync(cmd, async (_rt, sync) => {
-					const seen = new Set<string>();
-					let lastBalance: bigint | undefined;
-					const report = async (first: boolean) => {
-						const balance = await sync.readBalance();
-						if (balance !== undefined && balance !== lastBalance) {
-							const delta =
-								lastBalance === undefined
-									? ""
-									: `  (${signed(balance - lastBalance, sync.token.decimals, sync.token.symbol)})`;
-							print(
-								`${time(Date.now())}  balance  ${amount(
-									balance,
-									sync.token.decimals,
-									sync.token.symbol,
-								)}${delta}`,
-							);
-							lastBalance = balance;
-						}
-						const rows = (await sync.list()).sort(
-							(a, b) => a.timestamp - b.timestamp,
-						);
-						for (const tx of rows) {
-							const key = `${tx.txHash}:${tx.status}`;
-							if (seen.has(key)) continue;
-							seen.add(key);
-							if (first) continue;
-							const [, action, value, who, hash, status] = txRow(
-								tx,
-								sync.token.decimals,
-								sync.token.symbol,
-								!!opts.full,
-							);
-							print(
-								`${time(Date.now())}  ${action.padEnd(8)} ${value} ${who}  ${hash}  ${status}`,
-							);
-						}
-					};
-					await sync.tick();
-					await report(true);
-					if (opts.once) return;
-					print(`watching every ${opts.interval}s, Ctrl-C to stop`);
-					const interval = Math.max(5, Number(opts.interval)) * 1000;
-					await new Promise<void>((resolve) => {
-						const stop = () => {
-							clearInterval(timer);
-							resolve();
-						};
-						process.once("SIGINT", stop);
-						process.once("SIGTERM", stop);
-						const timer = setInterval(() => {
-							sync
-								.tick()
-								.then(() => report(false))
-								.catch((err: Error) =>
-									print(`${time(Date.now())}  sync failed: ${err.message}`),
-								);
-						}, interval);
-					});
-				});
-			},
-		);
+		.action(watch);
 }

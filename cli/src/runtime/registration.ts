@@ -10,17 +10,6 @@
 import { NO_FROM } from "@aztec-labs/aztec.js/account";
 import { Fr } from "@aztec-labs/aztec.js/fields";
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address";
-import {
-	bytesToHex,
-	createWalletClient,
-	erc20Abi,
-	http,
-	parseAbi,
-	zeroAddress,
-	type Address,
-	type Hex,
-} from "viem";
-import { privateKeyToAccount } from "viem/accounts";
 import { createPace } from "@obsidion/core/cadence";
 import { DEFAULT_CONTRACTS, registrationFloor } from "@obsidion/core/constants";
 import { isAllZeroHex } from "@obsidion/core/oxide";
@@ -28,14 +17,43 @@ import type {
 	NameClaimResponse,
 	RegistrationSchedule,
 } from "@obsidion/core/types";
+import { encodeLegacyRegistrationProofs } from "@obsidion/l1-contracts/intent.js";
 import {
+	BroadcasterContract,
+	buildClaimSponsorPayload,
+	buildClaimSubscribePayload,
+	buildSipaSweepBroadcasts,
+	claimFpcSponsoredFee,
+	encodeRegistrationProofs,
+	ensureContractRegisteredInPXE,
+	Network,
+	noticeboardPostInteractions,
+	OxideSipaIntent,
+	OxideTokenContract,
+	readNameClaimLog,
+	sipaFactoryOf,
+	type WebAuthnAlphaAuthProvider,
+} from "@obsidion/sdk";
+import {
+	type Address,
+	bytesToHex,
+	createWalletClient,
+	erc20Abi,
+	type Hex,
+	http,
+	parseAbi,
+	zeroAddress,
+} from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import {
+	type AccountPasskey,
 	AccountServiceClient,
 	composeWireNameHash,
-	createTurn,
-	currentRegistration,
 	createOxideL1Reader,
 	createRegistrationDepositReader,
 	createRegistrationSipaDeriver,
+	createTurn,
+	currentRegistration,
 	deploymentSipaRoute,
 	deriveBootstrapKey,
 	isTerminalRegistrationPhase,
@@ -44,78 +62,57 @@ import {
 	makeRegistrationDepositSeeder,
 	matchWireNameHash,
 	memoryStore,
-	pubkeyToR1KeyArg,
-	rebuildRegistrationBroadcast,
-	resumeOxideRegistration,
-	retryDelay,
-	seededRegistrationSalt,
-	startOxideRegistrationSession,
-	toWebAuthnAuthArg,
-	withClaimRetry,
-	type AccountPasskey,
 	type NameClaimRecord,
 	type OxideL1Reader,
 	type OxideRegistrationEnv,
 	type OxideRegistrationSessionDeps,
 	type OxideRegistrationStage,
-	type OxideResume,
 	type OxideResumeDeps,
 	type OxideSessionResult,
 	type OxideSignDeps,
 	type PendingRegistrationRecord,
-	type RegistrationBroadcastPayload,
+	pubkeyToR1KeyArg,
 	type RegistrationBroadcaster,
+	type RegistrationBroadcastPayload,
 	type RegistrationStore,
+	rebuildRegistrationBroadcast,
+	resumeOxideRegistration,
 	type SipaFundingToken,
+	seededRegistrationSalt,
+	sipaEventSeen,
+	startOxideRegistrationSession,
+	toWebAuthnAuthArg,
+	withClaimRetry,
 } from "../frontCore.ts";
-import {
-	BroadcasterContract,
-	Network,
-	OxideSipaIntent,
-	OxideTokenContract,
-	buildClaimSponsorPayload,
-	buildClaimSubscribePayload,
-	buildSipaSweepBroadcasts,
-	claimFpcSponsoredFee,
-	encodeRegistrationProofs,
-	ensureContractRegisteredInPXE,
-	fetchSipaEvents,
-	getBroadcasterArtifact,
-	readNameClaimLog,
-	noticeboardPostInteractions,
-	sipaFactoryOf,
-	type WebAuthnAlphaAuthProvider,
-} from "@obsidion/sdk";
-import { encodeLegacyRegistrationProofs } from "@obsidion/l1-contracts/intent.js";
+import { providerFor } from "../keystore/authenticator.ts";
+import { readAccountFile, rememberIdentity } from "../keystore/keystore.ts";
+import { CliError, errorMessage, fail, note, time } from "../output.ts";
 import type { Runtime } from "./boot.ts";
-import { stores } from "./stores.ts";
-import { networkIdOf } from "./sync.ts";
-import {
-	RAIL_REGISTRATION_BROADCAST,
-	bootstrapProviderFor,
-	claimSponsorContext,
-	nameClaims,
-	noteSubscribed,
-	type Keys,
-} from "./sponsor.ts";
+import { sipaFundingTokens } from "./depositFacts.ts";
+import { sipaDeployed, sweepRoutes, syncDeposits } from "./deposits.ts";
 import {
 	fundingSummary,
 	phaseLabel,
-	registrationKind,
-	registrationQuote,
-	scheduleForRecord,
-	signedSchedule,
-	termsFromClaim,
 	type RegistrationQuote,
 	type RegistrationTerms,
+	registrationKind,
+	registrationQuote,
 	type SignedClaim,
+	scheduleForRecord,
+	signedSchedule,
 	type TokenBalance,
+	termsFromClaim,
 } from "./registrationQuote.ts";
-import { sipaFundingTokens } from "./depositFacts.ts";
-import { sipaDeployed, sweepRoutes, syncDeposits } from "./deposits.ts";
-import { providerFor } from "../keystore/authenticator.ts";
-import { readAccountFile, rememberIdentity } from "../keystore/keystore.ts";
-import { CliError, fail, note, time } from "../output.ts";
+import {
+	bootstrapProviderFor,
+	claimSponsorContext,
+	type Keys,
+	nameClaims,
+	noteSubscribed,
+	RAIL_REGISTRATION_BROADCAST,
+} from "./sponsor.ts";
+import { stores } from "./stores.ts";
+import { networkIdOf } from "./sync.ts";
 
 function need(value: string | undefined, field: string): string {
 	if (!value || isAllZeroHex(value)) fail(`oxide manifest lacks ${field}`);
@@ -148,7 +145,6 @@ export async function registrationKeysOf(
 	};
 }
 
-/** The passkey as OxideAccount's on-chain verifier takes it: the r1 key and a WebAuthn signer. */
 /** A seconds clock for the claim retry's waits: it ticks while a wait holds it. */
 function secondsClock() {
 	const clock = memoryStore(Math.floor(Date.now() / 1000));
@@ -168,6 +164,7 @@ function secondsClock() {
 	};
 }
 
+/** The passkey as OxideAccount's on-chain verifier takes it: the r1 key and a WebAuthn signer. */
 export async function oxideAccountPasskey(
 	provider: WebAuthnAlphaAuthProvider,
 ): Promise<AccountPasskey> {
@@ -438,7 +435,6 @@ async function broadcasterContract(rt: Runtime): Promise<BroadcasterContract> {
  */
 export function registrationBroadcaster(
 	rt: Runtime,
-	ctx: RegistrationContext,
 	keys: Keys,
 	tag: string,
 ): RegistrationBroadcaster {
@@ -551,26 +547,27 @@ export function registrationBroadcaster(
 	};
 }
 
-/** Whether the broadcast mined: the `SIPA` event it sends this account is in the PXE. */
+/**
+ * Whether the broadcast mined: the `SIPA` event it sends this account is in the PXE, read at the
+ * chain head and matched by the salt and intent the deposit rail seeded.
+ */
 async function registrationBroadcastSeen(
 	rt: Runtime,
 	record: PendingRegistrationRecord,
 ): Promise<boolean> {
 	const store = stores(rt.storage).deposits;
 	await store.ready;
-	const salt = (await store.get(record.sipaAddress))?.messageSecret;
-	if (!salt)
+	const deposit = await store.get(record.sipaAddress);
+	const salt = deposit?.messageSecret;
+	const intentHash = deposit?.origin?.intentHash;
+	if (!salt || !intentHash)
 		throw new Error(`registration deposit ${record.sipaAddress} is not seeded`);
-	const token = await oxideToken(rt);
-	const events = await fetchSipaEvents(
-		rt.wallet,
-		token.address,
-		AztecAddress.fromStringUnsafe(record.l2Address),
-	);
-	const wanted = salt.toLowerCase();
-	return events.some(
-		(event) => event.sharedSecretSalt.toString().toLowerCase() === wanted,
-	);
+	// The token's immutables are stored before its events are read.
+	await oxideToken(rt);
+	return sipaEventSeen(rt.wallet, rt.tuple, record.l2Address, {
+		salt,
+		intentHash,
+	});
 }
 
 /** Maps a nameHash the registry holds back to a tag this wallet knows. */
@@ -721,7 +718,7 @@ function reportingFailure<A extends unknown[], R>(
 		try {
 			return await fn(...args);
 		} catch (err) {
-			note(`note: ${what}: ${(err as Error).message}`);
+			note(`note: ${what}: ${errorMessage(err)}`);
 			throw err;
 		}
 	};
@@ -758,7 +755,7 @@ function registrationDepositReader(
 export async function observeDeposits(rt: Runtime): Promise<void> {
 	await syncDeposits(rt).catch((err) => {
 		if (process.env.ZKMONEY_DEBUG)
-			note(`note: deposit observation failed: ${(err as Error).message}`);
+			note(`note: deposit observation failed: ${errorMessage(err)}`);
 	});
 }
 
@@ -825,6 +822,40 @@ export type RegistrationPublisher = (
 	record: PendingRegistrationRecord,
 ) => Promise<boolean>;
 
+/** How long a failed broadcast holds the next attempt off, by how many failed in a row. */
+const BROADCAST_BACKOFF_MS = [30_000, 60_000, 2 * 60_000, 5 * 60_000];
+const broadcastBackoff = (failures: number): number =>
+	BROADCAST_BACKOFF_MS[Math.min(failures, BROADCAST_BACKOFF_MS.length) - 1] ??
+	0;
+
+/** `payload` while it is this record's and its claim outlives the margin. */
+function livePayload(
+	payload: RegistrationBroadcastPayload | undefined,
+	record: PendingRegistrationRecord,
+): RegistrationBroadcastPayload | undefined {
+	if (payload?.sipaAddress.toLowerCase() !== record.sipaAddress.toLowerCase())
+		return undefined;
+	return payloadDeadlineMs(payload) > Date.now() + PAYLOAD_MARGIN_MS
+		? payload
+		: undefined;
+}
+
+/** A rebuild that ended the registration: there is nothing left to publish. */
+function failClosed(
+	record: PendingRegistrationRecord,
+	outcome: "failed" | "taken",
+): never {
+	if (outcome === "taken")
+		fail(
+			`@${record.tag} went to another account before its address was published`,
+			"pick another tag",
+		);
+	fail(
+		"the registration cannot go on from this record",
+		`run \`zkmoney register status\`, then \`zkmoney register ${record.tag}\` again`,
+	);
+}
+
 /**
  * Publishes a record's address as the web wallet's broadcast ledger does: the chain is asked first,
  * so a broadcast that already landed costs a read, not a proof; then `payload`, the session's own,
@@ -839,50 +870,49 @@ export function registrationPublisher(
 ): RegistrationPublisher {
 	let failures = 0;
 	let dueAt = 0;
+	/** The payload this attempt sends; none when the rail is spent or the claim server asks to wait. */
+	const signedFor = async (record: PendingRegistrationRecord) => {
+		const live = livePayload(payload, record);
+		if (live) return live;
+		const rebuilt = await rebuildRegistrationBroadcast(
+			await resumeDeps(rt, ctx),
+			record,
+			await signDepsFor(rt, ctx, keys),
+		);
+		switch (rebuilt.kind) {
+			case "payload":
+				return rebuilt.payload;
+			case "closed":
+				return failClosed(record, rebuilt.outcome);
+			case "wait":
+				note(
+					`note: not published yet; trying again in ${Math.ceil(rebuilt.ms / 1000)}s`,
+				);
+				dueAt = Date.now() + rebuilt.ms;
+				return undefined;
+			default:
+				return undefined;
+		}
+	};
 	return async (record) => {
 		if (!broadcastOwed(record)) return record.broadcast;
 		if (Date.now() < dueAt) return false;
 		try {
-			if (!(await registrationBroadcastSeen(rt, record).catch(() => false))) {
-				let signed =
-					payload?.sipaAddress.toLowerCase() ===
-						record.sipaAddress.toLowerCase() &&
-					payloadDeadlineMs(payload) > Date.now() + PAYLOAD_MARGIN_MS
-						? payload
-						: undefined;
-				if (!signed) {
-					const rebuilt = await rebuildRegistrationBroadcast(
-						await resumeDeps(rt, ctx),
-						record,
-						await signDepsFor(rt, ctx, keys),
-					);
-					if (rebuilt.kind === "closed")
-						fail(
-							rebuilt.outcome === "taken"
-								? `@${record.tag} went to another account before its address was published`
-								: "the registration cannot go on from this record",
-							rebuilt.outcome === "taken"
-								? "pick another tag"
-								: `run \`zkmoney register status\`, then \`zkmoney register ${record.tag}\` again`,
-						);
-					if (rebuilt.kind === "spent") return false;
-					if (rebuilt.kind === "wait") {
-						note(
-							`note: not published yet; trying again in ${Math.ceil(rebuilt.ms / 1000)}s`,
-						);
-						dueAt = Date.now() + rebuilt.ms;
-						return false;
-					}
-					signed = rebuilt.payload;
-				}
-				await registrationBroadcaster(rt, ctx, keys, record.tag)(signed);
+			const seen = await registrationBroadcastSeen(rt, record).catch(
+				() => false,
+			);
+			if (!seen) {
+				const signed = await signedFor(record);
+				if (!signed) return false;
+				await registrationBroadcaster(rt, keys, record.tag)(signed);
 			}
 			await ctx.pending.store.broadcastSent(record.sipaAddress);
 			return true;
 		} catch (err) {
 			if (err instanceof CliError) throw err;
-			note(`note: the broadcast failed: ${(err as Error).message}`);
-			dueAt = Date.now() + retryDelay(++failures);
+			note(`note: the broadcast failed: ${errorMessage(err)}`);
+			failures += 1;
+			dueAt = Date.now() + broadcastBackoff(failures);
 			return false;
 		}
 	};
@@ -920,12 +950,8 @@ export async function readRegistrationProgress(
 		ctx.l1.readUserAddress(ctx.env.registry, record.nameHash),
 		loadRegistrationTerms(rt, record.account, record.tag),
 	]);
-	const registered =
-		owner === zeroAddress
-			? false
-			: owner.toLowerCase() === record.account.toLowerCase()
-				? true
-				: null;
+	const ours = owner.toLowerCase() === record.account.toLowerCase();
+	const registered = owner === zeroAddress ? false : ours || null;
 	const schedule = scheduleForRecord(record, terms, ctx.schedule);
 	return {
 		record,
@@ -964,6 +990,51 @@ export interface WaitOptions {
 	publish: RegistrationPublisher;
 }
 
+/** Reports each change in the record's broadcast, holdings, sweep and phase once. */
+function progressReporter(
+	rt: Runtime,
+	ctx: RegistrationContext,
+	record: PendingRegistrationRecord,
+	onLine: (line: string) => void,
+) {
+	let lastFunding: string | undefined;
+	let lastPhase = record.phase;
+	let lastBroadcast = record.broadcast;
+	let lastSwept = record.sweptAt !== undefined;
+	const reportHoldings = ({ balances, swept }: RegistrationProgress) => {
+		const funding = fundingSummary(balances);
+		if (funding !== lastFunding) {
+			const held = balances.some((b) => b.balance > 0n);
+			if (lastFunding !== undefined || held)
+				onLine(`deposit address holds ${funding}`);
+			lastFunding = funding;
+		}
+		if (swept && !lastSwept) {
+			lastSwept = true;
+			onLine("swept; waiting for the registry");
+		}
+	};
+	return async (current: PendingRegistrationRecord): Promise<void> => {
+		const terminal = isTerminalRegistrationPhase(current.phase);
+		if (current.broadcast !== lastBroadcast) {
+			lastBroadcast = current.broadcast;
+			if (current.broadcast) onLine("relayers notified");
+		}
+		if (!terminal) {
+			const progress = await readRegistrationProgress(rt, ctx, current).catch(
+				() => undefined,
+			);
+			if (progress) reportHoldings(progress);
+		}
+		if (current.phase !== lastPhase) {
+			lastPhase = current.phase;
+			// The tick that finds a sweep also stamps the record funded, which the sweep line supersedes.
+			if (!terminal && current.sweptAt === undefined)
+				onLine(phaseLabel(current.phase));
+		}
+	};
+}
+
 /**
  * Ticks the record until the registry names the account, the name is lost, or `timeoutMs` passes.
  * Until the relayers have heard about the address, a tick publishes it when an attempt is due, and
@@ -978,53 +1049,22 @@ export async function waitForRegistration(
 	const deps = await resumeDeps(rt, ctx);
 	const deadline = Date.now() + opts.timeoutMs;
 	const expected = { account: record.account, nameHash: record.nameHash };
-	let lastFunding: string | undefined;
-	let lastPhase = record.phase;
-	let lastBroadcast = record.broadcast;
-	let lastSwept = record.sweptAt !== undefined;
+	const report = progressReporter(rt, ctx, record, opts.onLine);
+	const latest = async () => (await ctx.pending.get(record.account)) ?? record;
 	for (;;) {
 		await observeDeposits(rt);
 		const { outcome } = await resumeOxideRegistration(deps, {
 			expectedRecord: expected,
 		});
-		await opts.publish((await ctx.pending.get(record.account)) ?? record);
-		const current = (await ctx.pending.get(record.account)) ?? record;
-		if (current.broadcast !== lastBroadcast) {
-			lastBroadcast = current.broadcast;
-			if (current.broadcast) opts.onLine("relayers notified");
-		}
-		if (!isTerminalRegistrationPhase(current.phase)) {
-			const progress = await readRegistrationProgress(rt, ctx, current).catch(
-				() => undefined,
-			);
-			if (progress) {
-				const funding = fundingSummary(progress.balances);
-				if (funding !== lastFunding) {
-					if (
-						lastFunding !== undefined ||
-						progress.balances.some((b) => b.balance > 0n)
-					)
-						opts.onLine(`deposit address holds ${funding}`);
-					lastFunding = funding;
-				}
-				if (progress.swept && !lastSwept) {
-					lastSwept = true;
-					opts.onLine("swept; waiting for the registry");
-				}
-			}
-		}
-		if (current.phase !== lastPhase) {
-			lastPhase = current.phase;
-			// The tick that finds a sweep also stamps the record funded, which the sweep line supersedes.
-			if (
-				!isTerminalRegistrationPhase(current.phase) &&
-				current.sweptAt === undefined
-			)
-				opts.onLine(phaseLabel(current.phase));
-		}
-		if (outcome === "confirmed" || outcome === "taken" || outcome === "failed")
+		await opts.publish(await latest());
+		await report(await latest());
+		if (
+			outcome === "confirmed" ||
+			outcome === "taken" ||
+			outcome === "failed" ||
+			outcome === "needs_recovery"
+		)
 			return outcome;
-		if (outcome === "needs_recovery") return outcome;
 		if (Date.now() >= deadline) return "timeout";
 		await new Promise((resolve) => setTimeout(resolve, opts.intervalMs));
 	}
@@ -1065,14 +1105,14 @@ export async function rememberRegistered(
 	ctx: RegistrationContext,
 	subject: Pick<PendingRegistrationRecord, "account" | "tag" | "l2Address">,
 ): Promise<void> {
-	rememberIdentity(rt.config.home, rt.config.network, {
+	rememberIdentity(rt.config.home, rt.config.dir, {
 		l2Address: subject.l2Address,
 		l1Account: subject.account,
 		tag: subject.tag,
 	});
-	await cacheNameClaimFromLog(rt, ctx, subject).catch((err: Error) =>
+	await cacheNameClaimFromLog(rt, ctx, subject).catch((err: unknown) =>
 		note(
-			`note: the NameClaim was not cached (${err.message}); the first sponsored batch reads the log`,
+			`note: the NameClaim was not cached (${errorMessage(err)}); the first sponsored batch reads the log`,
 		),
 	);
 }

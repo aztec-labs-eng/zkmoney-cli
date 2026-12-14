@@ -4,64 +4,61 @@
  * the escrow holds. The creator's history row keeps the refund material, so a cancel needs only the
  * link and the keys. Email-locked links are not handled here.
  */
+
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address";
-import type { Fr } from "@aztec-labs/aztec.js/fields";
-import { formatUnits } from "viem";
 import {
 	DEFAULT_CONTRACTS,
-	PAYLINK_CANCEL_MARGIN_SECONDS,
 	PAYLINK_GRACE_PERIOD_SECONDS,
 	SECONDS_IN_A_DAY,
 } from "@obsidion/core/constants";
 import {
+	type ClaimSponsorContext,
+	decodePaylinkInline,
+	encodePaylinkInline,
+	nextOperationId,
+	type ObsidionAccount,
+	type PaylinkNoteView,
+	type PaylinkParams,
+	PaylinkService,
+	paylinkVoucherUses,
+	type TokenService,
+	UnknownRailError,
+} from "@obsidion/sdk";
+import { formatUnits } from "viem";
+import {
 	allowanceCovers,
+	canCancelAt,
 	isPaylinkInRefundWindow,
+	type LinkFacts,
+	type PaylinkRecord as LinkRecord,
 	linkIdFor,
 	loadRecords,
+	type PaylinkStatusKind,
+	type PaylinkTransaction,
 	paylinkRefundEligibility,
 	paylinkStatusFor,
 	paylinkWindows,
 	readPaylinkNote,
-	type PaylinkRecord as LinkRecord,
-	type LinkFacts,
-	type PaylinkStatusKind,
-	type PaylinkTransaction,
 	type TokenInTxService,
 	type TransactionStatus,
 } from "../frontCore.ts";
-import {
-	PaylinkActionEnum,
-	PaylinkService,
-	UnknownRailError,
-	decodePaylinkInline,
-	encodePaylinkInline,
-	nextOperationId,
-	paylinkVoucherUses,
-	type ClaimSponsorContext,
-	type ObsidionAccount,
-	type PaylinkNoteView,
-	type PaylinkParams,
-	type TokenService,
-} from "@obsidion/sdk";
-import { fail } from "../output.ts";
+import { errorMessage, fail } from "../output.ts";
+import { type Allowance, allowanceLine, readAllowance } from "./allowance.ts";
 import type { Runtime } from "./boot.ts";
 import { Records } from "./records.ts";
-import { stores } from "./stores.ts";
-import { trackSubmission, type Submission } from "./submission.ts";
-import { networkIdOf } from "./sync.ts";
-import { parseSendAmount, refuseInterrupted, sponsorOrFail } from "./send.ts";
 import {
-	claimSponsorRail,
-	noteSubscribed,
-	RAIL_REGISTERED,
-	RAIL_VOUCHER,
-} from "./sponsor.ts";
+	type ParsedAmount,
+	parseSendAmount,
+	refuseInterrupted,
+	sponsorOrFail,
+} from "./send.ts";
+import { claimSponsorRail, noteSubscribed, RAIL_VOUCHER } from "./sponsor.ts";
+import { stores } from "./stores.ts";
+import { type Submission, trackSubmission } from "./submission.ts";
+import { networkIdOf } from "./sync.ts";
 import { requireTeeSigner } from "./tee.ts";
-import { readAllowance, allowanceLine, type Allowance } from "./allowance.ts";
-export { readAllowance, allowanceLine, type Allowance } from "./allowance.ts";
 
 export const PAYLINK_KIND = "paylink";
-/** Entered by gift alone: one sponsored claim the creator handed the link's escrow. */
 /** How long a link stays claimable when the creator picks no expiry. */
 export const DEFAULT_CLAIM_WINDOW_DAYS = 30;
 const NOTE_READ_TIMEOUT_MS = 20_000;
@@ -76,23 +73,26 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
 
 export type PaylinkStage = "building" | "proving" | "submitting";
 
+const MAINNET_ORIGIN = "https://wallet.zk.money";
+/** Each deployment's web wallet, by the profile's directory. */
 const WALLET_ORIGINS: Record<string, string> = {
-	mainnet: "https://wallet.zk.money",
-	testnet: "https://staging.zk.money",
+	mainnet: MAINNET_ORIGIN,
+	staging: "https://wallet.staging.zk.money",
+	dev: "https://wallet.dev.zk.money",
 	sandbox: "http://localhost:5173",
 };
 
 /** The web wallet a link opens in; the CLI claims links from any origin. */
-export function walletOrigin(network: string, env = process.env): string {
+export function walletOrigin(dir: string, env = process.env): string {
 	return (
 		env.ZKMONEY_WALLET_URL?.replace(/\/$/, "") ??
-		WALLET_ORIGINS[network] ??
-		WALLET_ORIGINS.mainnet!
+		WALLET_ORIGINS[dir] ??
+		MAINNET_ORIGIN
 	);
 }
 
-export const linkUrl = (network: string, fragment: string) =>
-	`${walletOrigin(network)}/link#${fragment}`;
+export const linkUrl = (dir: string, fragment: string) =>
+	`${walletOrigin(dir)}/link#${fragment}`;
 
 /** A pasted link, from any host, or a bare fragment. */
 export function parseLink(text: string): {
@@ -278,7 +278,7 @@ export function usesAfter(
  * yet subscribed on the registered rail subscribes in the create batch and holds the whole
  * allowance, as the web wallet counts it. A stored zero counts as none.
  */
-export async function voucherDecision(
+async function voucherDecision(
 	rt: Runtime,
 ): Promise<
 	| { voucher: ClaimSponsorContext; allowance: Allowance }
@@ -291,7 +291,7 @@ export async function voucherDecision(
 		if (err instanceof UnknownRailError)
 			return { reason: "this deployment's ClaimFPC offers no voucher rail" };
 		return {
-			reason: `the voucher rail could not be read: ${(err as Error).message}`,
+			reason: `the voucher rail could not be read: ${errorMessage(err)}`,
 		};
 	}
 	let allowance: Allowance;
@@ -299,21 +299,192 @@ export async function voucherDecision(
 		allowance = await readAllowance(rt);
 	} catch (err) {
 		return {
-			reason: `the sponsored allowance could not be read: ${(err as Error).message}`,
+			reason: `the sponsored allowance could not be read: ${errorMessage(err)}`,
 		};
 	}
 	if (!allowanceCovers(allowance.state, 2))
 		return {
-			reason: `the sponsored allowance does not cover the link and its voucher (${allowanceLine(
-				allowance.state,
-			)})`,
+			reason: `the sponsored allowance does not cover the link and its voucher (${allowanceLine(allowance.state)})`,
 			allowance,
 		};
 	return { voucher, allowance };
 }
 
+/**
+ * The voucher rail a new link rides and the allowance read before the link spends from it. A link
+ * asked to carry a voucher that cannot be attached stops here.
+ */
+async function voucherFor(
+	rt: Runtime,
+	wanted: boolean,
+): Promise<{ rail?: ClaimSponsorContext; allowance?: Allowance }> {
+	if (!wanted)
+		return { allowance: await readAllowance(rt).catch(() => undefined) };
+	const decision = await voucherDecision(rt);
+	if (!decision.voucher)
+		fail(
+			`the link cannot carry a voucher: ${decision.reason}`,
+			"make it with --no-voucher, and the claimer then needs a registered tag",
+		);
+	return { rail: decision.voucher, allowance: decision.allowance };
+}
+
 export const newPaylinkId = () =>
 	`link-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+const linkOf = (dir: string, params: PaylinkParams) => {
+	const fragment = encodePaylinkInline(params);
+	return { fragment, url: linkUrl(dir, fragment) };
+};
+
+/** Writes a link's row over any earlier one for the same link. */
+async function putLink(rt: Runtime, row: LinkRecord): Promise<void> {
+	const { paylinks } = stores(rt.storage);
+	await rt.storage.db().write(async (w) => {
+		if (await paylinks.get(row.id, w)) await paylinks.remove(row.id, w);
+		await paylinks.put(row, w);
+	});
+}
+
+/** The link row an operation wrote, once its deposit was prepared. */
+async function linkOfOperation(rt: Runtime, operationId: string) {
+	const [held] = await loadRecords(
+		stores(rt.storage).paylinks.where("operation", operationId.toLowerCase()),
+	);
+	return held;
+}
+
+/** A link to fund: its inputs, parsed and in range. */
+interface PaylinkPlan {
+	amount: ParsedAmount;
+	memo?: string;
+	windowSeconds: bigint;
+	/** Whether the link carries a voucher; one that cannot be attached stops the link. */
+	voucher: boolean;
+}
+
+/**
+ * Funds a planned link: the operation first, the link's row as soon as its secrets exist, then the
+ * deposit. A deposit that throws past the submit boundary is returned as submitted, since the link
+ * it funds is already on record.
+ */
+async function fundPaylink(
+	rt: Runtime,
+	plan: PaylinkPlan,
+	onStage: (stage: PaylinkStage) => void,
+): Promise<PaylinkRecord> {
+	const { amount, memo } = plan;
+	const tokenService = await rt.tokenService();
+	const token = await tokenService.fetchTokenInformation();
+	const { unlocked, account } = await rt.account();
+	const balance = await tokenService.getBalance();
+	if (balance < amount.atomic) fail("the balance does not cover the link");
+	const svc = await paylinkService(rt);
+	const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);
+	const { rail: voucherRail, allowance } = await voucherFor(rt, plan.voucher);
+	const windows = paylinkWindows(
+		BigInt(await latestChainSeconds(rt)),
+		plan.windowSeconds,
+		PAYLINK_GRACE_PERIOD_SECONDS,
+	);
+	const operationId = nextOperationId("paylink-create");
+	const { operations, paylinks } = stores(rt.storage);
+	await Promise.all([operations.ready, paylinks.ready]);
+	const linkedToken = await linkToken(rt, Number(amount.text));
+	await operations.begin({
+		operationId,
+		flow: "paylink-create",
+		summary: `$${amount.text} paylink`,
+	});
+	// What the link's row holds before its secrets exist.
+	const draft = {
+		timestamp: Date.now(),
+		operationId,
+		networkId: networkIdOf(rt),
+		kind: "paylink-create" as const,
+		amountAtomic: amount.atomic,
+		token: linkedToken,
+		tokenAddress: linkedToken.address,
+		flavor: "direct" as const,
+		obsidionAccountAddress: account.getAddress().toString(),
+		...(memo !== undefined ? { memo } : {}),
+		fromClaimable: Number(windows.fromClaimable),
+		untilClaimable: Number(windows.untilClaimable),
+		refundableUntil: Number(windows.refundableUntil),
+	};
+	const usesLeft = allowance && usesAfter(allowance, voucherRail !== undefined);
+	const base = {
+		voucher: voucherRail !== undefined,
+		...(usesLeft !== undefined ? { usesLeft } : {}),
+		amountAtomic: amount.atomic.toString(),
+		decimals: token.decimals,
+		symbol: token.symbol,
+		memo,
+		untilClaimable: Number(windows.untilClaimable),
+	};
+	let link: { fragment: string; url: string } | undefined;
+	// The operation and the link take the hash in one write, before the node takes the tx.
+	const submission = trackSubmission(async (txHash) => {
+		const held = await linkOfOperation(rt, operationId);
+		await rt.storage.db().write(async (w) => {
+			if (held) await paylinks.apply(held.id, { type: "sent", txHash }, w);
+			await operations.apply(operationId, { type: "sent", txHash }, w);
+		});
+	});
+	try {
+		onStage("proving");
+		await operations.apply(operationId, { type: "proving", at: Date.now() });
+		const params = await svc.createSponsoredPaylink(
+			{
+				amount: amount.atomic,
+				token: tokenService.tokenAddress,
+				window: windows,
+				memo,
+				senderTag: unlocked.file.identity?.tag,
+				masterSecret: unlocked.masterSecret,
+				...(voucherRail ? { voucher: { railId: voucherRail.railId } } : {}),
+			},
+			sponsor,
+			{
+				operationId,
+				onTxHash: submission.onTxHash,
+				// The link exists before the deposit proves: its row carries it from here.
+				onPrepared: async (prepared) => {
+					link = linkOf(rt.config.dir, prepared);
+					await putLink(rt, {
+						...draft,
+						payToEmailSecret: prepared.secret.toString(),
+						fallbackSecret: prepared.fallbackSecret.toString(),
+						paylink: link.url,
+						id: linkIdFor(prepared),
+					});
+				},
+			},
+		);
+		if (sponsor.subscribe) noteSubscribed(account, sponsor);
+		onStage("submitting");
+		link = linkOf(rt.config.dir, params);
+		const held = await linkOfOperation(rt, operationId);
+		if (held)
+			await paylinks
+				.apply(held.id, { type: "funded", paylink: link.url })
+				.catch(() => {});
+		await settle(rt, operationId, params.txHash);
+		return { ...base, ...link, txHash: params.txHash, outcome: "mined" };
+	} catch (err) {
+		const failure = await operationFailure(rt, operationId, submission);
+		if (failure && link)
+			return {
+				...base,
+				...link,
+				txHash: failure.inFlight,
+				outcome: "submitted",
+			};
+		throw err;
+	} finally {
+		await submission.stop();
+	}
+}
 
 export async function createPaylink(
 	rt: Runtime,
@@ -335,8 +506,7 @@ export async function createPaylink(
 		"check `zkmoney txs`, then use a new key",
 	);
 	onStage("building");
-	const tokenService = await rt.tokenService();
-	const token = await tokenService.fetchTokenInformation();
+	const token = await (await rt.tokenService()).fetchTokenInformation();
 	const amount = parseSendAmount(input.amount, token.decimals);
 	const memo = input.memo?.trim() || undefined;
 	const expiryDays = input.expiryDays ?? DEFAULT_CLAIM_WINDOW_DAYS;
@@ -347,157 +517,12 @@ export async function createPaylink(
 		fail(
 			`the claim window must outlast the ${PAYLINK_GRACE_PERIOD_SECONDS}s grace period`,
 		);
-	const { unlocked, account } = await rt.account();
+	const voucher = input.voucher !== false;
 	const { result, replayed } = await records.once<PaylinkRecord>(
 		PAYLINK_KIND,
 		id,
-		{
-			amount: amount.atomic.toString(),
-			memo,
-			expiryDays,
-			voucher: input.voucher !== false,
-		},
-		async () => {
-			const balance = await tokenService.getBalance();
-			if (balance < amount.atomic) fail("the balance does not cover the link");
-			const svc = await paylinkService(rt);
-			const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);
-			// A voucher is asked for unless --no-voucher: one that cannot be attached stops the link.
-			let voucherRail: ClaimSponsorContext | undefined;
-			let before: Allowance | undefined;
-			if (input.voucher !== false) {
-				const decision = await voucherDecision(rt);
-				if (!decision.voucher)
-					fail(
-						`the link cannot carry a voucher: ${decision.reason}`,
-						"make it with --no-voucher, and the claimer then needs a registered tag",
-					);
-				voucherRail = decision.voucher;
-				before = decision.allowance;
-			} else {
-				before = await readAllowance(rt).catch(() => undefined);
-			}
-			const chainNow = BigInt(await latestChainSeconds(rt));
-			const windows = paylinkWindows(
-				chainNow,
-				windowSeconds,
-				PAYLINK_GRACE_PERIOD_SECONDS,
-			);
-			const operationId = nextOperationId("paylink-create");
-			const { operations, paylinks } = stores(rt.storage);
-			await Promise.all([operations.ready, paylinks.ready]);
-			const linkToken_ = await linkToken(rt, Number(amount.text));
-			await operations.begin({
-				operationId,
-				flow: "paylink-create",
-				summary: `$${amount.text} paylink`,
-			});
-			const draft = {
-				timestamp: Date.now(),
-				operationId,
-				networkId: networkIdOf(rt),
-				kind: "paylink-create" as const,
-				amountAtomic: amount.atomic,
-				token: linkToken_,
-				tokenAddress: linkToken_.address,
-				flavor: "direct" as const,
-				obsidionAccountAddress: account.getAddress().toString(),
-				...(memo !== undefined ? { memo } : {}),
-			};
-			const rowFields = (
-				p: { secret: Fr; fallbackSecret: Fr },
-				url: string,
-			) => ({
-				payToEmailSecret: p.secret.toString(),
-				fallbackSecret: p.fallbackSecret.toString(),
-				fromClaimable: Number(windows.fromClaimable),
-				untilClaimable: Number(windows.untilClaimable),
-				refundableUntil: Number(windows.refundableUntil),
-				paylink: url,
-			});
-			const linkOfOperation = async () =>
-				(
-					await loadRecords(
-						paylinks.where("operation", operationId.toLowerCase()),
-					)
-				)[0];
-			const usesLeft = before && usesAfter(before, voucherRail !== undefined);
-			const base = {
-				voucher: voucherRail !== undefined,
-				...(usesLeft !== undefined ? { usesLeft } : {}),
-				amountAtomic: amount.atomic.toString(),
-				decimals: token.decimals,
-				symbol: token.symbol,
-				memo,
-				untilClaimable: Number(windows.untilClaimable),
-			};
-			let link: { fragment: string; url: string } | undefined;
-			// The operation and the link take the hash in one write, before the node takes the tx.
-			const submission = trackSubmission(async (txHash) => {
-				const held = await linkOfOperation();
-				await rt.storage.db().write(async (w) => {
-					if (held) await paylinks.apply(held.id, { type: "sent", txHash }, w);
-					await operations.apply(operationId, { type: "sent", txHash }, w);
-				});
-			});
-			try {
-				onStage("proving");
-				await operations.apply(operationId, {
-					type: "proving",
-					at: Date.now(),
-				});
-				const params = await svc.createSponsoredPaylink(
-					{
-						amount: amount.atomic,
-						token: tokenService.tokenAddress,
-						window: windows,
-						memo,
-						senderTag: unlocked.file.identity?.tag,
-						masterSecret: unlocked.masterSecret,
-						...(voucherRail ? { voucher: { railId: voucherRail.railId } } : {}),
-					},
-					sponsor,
-					{
-						operationId,
-						onTxHash: submission.onTxHash,
-						// The link exists before the deposit proves: its record carries it from here.
-						onPrepared: async (prepared) => {
-							const fragment = encodePaylinkInline(prepared);
-							link = { fragment, url: linkUrl(rt.network, fragment) };
-							const fields = rowFields(prepared, link.url);
-							const id = linkIdFor(prepared);
-							await rt.storage.db().write(async (w) => {
-								if (await paylinks.get(id, w)) await paylinks.remove(id, w);
-								await paylinks.put({ ...draft, ...fields, id }, w);
-							});
-						},
-					},
-				);
-				if (sponsor.subscribe) noteSubscribed(account, sponsor);
-				onStage("submitting");
-				const fragment = encodePaylinkInline(params);
-				link = { fragment, url: linkUrl(rt.network, fragment) };
-				const held = await linkOfOperation();
-				if (held)
-					await paylinks
-						.apply(held.id, { type: "funded", paylink: link.url })
-						.catch(() => {});
-				await settle(rt, operationId, params.txHash);
-				return { ...base, ...link, txHash: params.txHash, outcome: "mined" };
-			} catch (err) {
-				const failure = await operationFailure(rt, operationId, submission);
-				if (failure && link)
-					return {
-						...base,
-						...link,
-						txHash: failure.inFlight,
-						outcome: "submitted",
-					};
-				throw err;
-			} finally {
-				await submission.stop();
-			}
-		},
+		{ amount: amount.atomic.toString(), memo, expiryDays, voucher },
+		() => fundPaylink(rt, { amount, memo, windowSeconds, voucher }, onStage),
 	);
 	return { id, record: result, replayed };
 }
@@ -539,11 +564,8 @@ export function creatorAction(
 ): CreatorAction | undefined {
 	if (status !== "awaitingClaim" && status !== "expired") return undefined;
 	if (!refundable(row, funding, nowSec)) return undefined;
-	if (isPaylinkInRefundWindow(row, nowSec))
-		return nowSec + Number(PAYLINK_CANCEL_MARGIN_SECONDS) < row.refundableUntil!
-			? "cancel"
-			: undefined;
-	return "reclaim";
+	if (!isPaylinkInRefundWindow(row, nowSec)) return "reclaim";
+	return canCancelAt(row.refundableUntil ?? 0, nowSec) ? "cancel" : undefined;
 }
 
 export interface PaylinkView {
@@ -577,14 +599,14 @@ export async function viewPaylink(
 	]);
 	const view: PaylinkView = {
 		fragment,
-		url: record?.url ?? linkUrl(rt.network, fragment),
+		url: record?.url ?? linkUrl(rt.config.dir, fragment),
 		spent,
 		chainNow,
 		fundingTxHash: record?.txHash,
 	};
 	if (!spent) {
 		try {
-			// The note read simulates against a PXE that trails the tip; bounded so it cannot hang the status.
+			// The note read waits for the PXE to sync to the tip; bounded so it cannot hang the status.
 			const resolved = await withTimeout(
 				svc.resolveLink(params),
 				NOTE_READ_TIMEOUT_MS,

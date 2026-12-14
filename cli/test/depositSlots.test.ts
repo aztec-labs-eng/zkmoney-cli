@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { IStorageAdapter } from "../src/frontCore.ts";
 import {
+	type DepositSlot,
 	DepositSlots,
 	depositScope,
 	readAllSlots,
-	type DepositSlot,
 } from "../src/runtime/depositSlots.ts";
 
 class MemoryStorage implements IStorageAdapter {

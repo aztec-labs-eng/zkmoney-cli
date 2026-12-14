@@ -13,13 +13,12 @@ import type {
 	RegistrationKind,
 	RegistrationSchedule,
 } from "@obsidion/core/types";
-import {
-	type PendingRegistrationPhase,
-	type PendingRegistrationRecord,
-	type SipaFundingToken,
+import type {
+	PendingRegistrationPhase,
+	SipaFundingToken,
 } from "../frontCore.ts";
 import { amount, fields, shorten, when } from "../output.ts";
-import { feeScale } from "./depositFacts.ts";
+import { bigMax, feeScale } from "./depositFacts.ts";
 
 /** The sign response with its reservation hold optional, so a response without one still reads. */
 export type SignedClaim = Omit<NameClaimResponse, "hold"> & { hold?: NameHold };
@@ -126,7 +125,7 @@ export function registrationQuote(
 	const floor = registrationFloor(schedule);
 	return {
 		kind,
-		total: floor > ask ? floor : ask,
+		total: bigMax(floor, ask),
 		floor,
 		fee: schedule.fee,
 		raised: floor > ask,
@@ -152,10 +151,10 @@ export function fundedInFeeUnits(
 	feeToken: SipaFundingToken,
 	balances: readonly TokenBalance[],
 ): bigint {
-	return balances.reduce((best, b) => {
-		const scaled = b.balance * feeScale(feeToken, b.token);
-		return scaled > best ? scaled : best;
-	}, 0n);
+	return balances.reduce(
+		(best, b) => bigMax(best, b.balance * feeScale(feeToken, b.token)),
+		0n,
+	);
 }
 
 export function phaseLabel(phase: PendingRegistrationPhase): string {
@@ -179,7 +178,7 @@ export function acceptedTokensLine(
 	tokens: readonly SipaFundingToken[],
 ): string {
 	const symbols = tokens.map((t) => t.symbol);
-	if (symbols.length === 1) return symbols[0]!;
+	if (symbols.length === 1) return symbols[0];
 	const [fee, ...others] = symbols;
 	return `${symbols.join(", ")} (${others.join(" and ")} are swapped to ${fee})`;
 }

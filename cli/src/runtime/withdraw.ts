@@ -8,70 +8,77 @@
 import { EthAddress } from "@aztec-labs/aztec.js/addresses";
 import { Fr } from "@aztec-labs/aztec.js/fields";
 import {
-	formatUnits,
-	getAddress,
-	isAddress,
-	type Address,
-	type Hex,
-} from "viem";
-import {
 	DEFAULT_DECIMALS,
 	WITHDRAW_RELAYER_TIP,
 } from "@obsidion/core/constants";
 import type { OxideEnvTuple } from "@obsidion/core/types";
 import {
+	assertExecutorServesPortal,
 	L1SwapEscrowReader,
 	L1WithdrawalFinalizationReader,
-	SwapOnWithdrawSimulator,
-	SwapTipExceedsInputError,
-	assertExecutorServesPortal,
 	nextOperationId,
 	planSwapOnWithdraw,
 	readWithdrawalExecutor,
 	type SwapOnWithdrawOutput,
 	type SwapOnWithdrawPlan,
+	SwapOnWithdrawSimulator,
+	SwapTipExceedsInputError,
 	type WithdrawalExecutor,
 	type WithdrawalOptions,
 } from "@obsidion/sdk";
 import { WITHDRAWAL_PHASE_COPY } from "@obsidion/wallet-features/withdraw/withdrawalPhase";
 import {
-	PredicateScreeningService,
-	WITHDRAWAL_TERMINAL_PHASES,
+	type Address,
+	formatUnits,
+	getAddress,
+	type Hex,
+	isAddress,
+} from "viem";
+import {
+	type AddressScreener,
+	type Contact,
 	createOxideL1Reader,
 	deriveBootstrapKey,
 	deriveSwapEscrowRecoverySalt,
 	isWithdrawalDelayed,
 	newWithdrawalLocalId,
+	type PredicateScreeningConfig,
+	PredicateScreeningService,
 	passThroughScreener,
 	resolveOxideAccountFactory,
 	resolveWithdrawalWiring,
 	swapWithdrawalAmounts,
 	toFailure,
-	withdrawalAmounts,
-	withdrawalStepper,
-	withdrawalRecipients,
-	type AddressScreener,
-	type Contact,
-	type PredicateScreeningConfig,
+	WITHDRAWAL_TERMINAL_PHASES,
 	type WithdrawalDeployment,
 	type WithdrawalRecord,
 	type WithdrawalWiring,
+	withdrawalAmounts,
+	withdrawalRecipients,
+	withdrawalStepper,
 } from "../frontCore.ts";
 import {
-	amount as formatAmount,
+	errorMessage,
 	fail,
+	amount as formatAmount,
 	note,
 	shorten,
 	when,
 } from "../output.ts";
 import type { Runtime } from "./boot.ts";
-import { quoteFasterProof, type FasterProof } from "./fasterProof.ts";
+import { type FasterProof, quoteFasterProof } from "./fasterProof.ts";
 import { Records } from "./records.ts";
-import { stores } from "./stores.ts";
-import { networkIdOf } from "./sync.ts";
-import { trackSubmission } from "./submission.ts";
-import { parseSendAmount, refuseInterrupted, sponsorOrFail } from "./send.ts";
+import {
+	type ParsedAmount,
+	parseSendAmount,
+	refuseInterrupted,
+	requireBalance,
+	sponsorOrFail,
+} from "./send.ts";
 import { keysOf, noteSubscribed } from "./sponsor.ts";
+import { stores } from "./stores.ts";
+import { trackSubmission } from "./submission.ts";
+import { networkIdOf } from "./sync.ts";
 
 export const WITHDRAWAL_KIND = "withdrawal";
 
@@ -106,11 +113,11 @@ export function predicateConfigFromEnv(
 		!apiKey && "ZKMONEY_PREDICATE_API_KEY",
 	].filter((m): m is string => !!m);
 	if (missing.length === 3) return undefined;
-	if (missing.length)
+	if (!verificationHash || !chain || !apiKey)
 		fail(`screening is half configured: ${missing.join(", ")} missing`);
 	return {
-		verificationHash: verificationHash!,
-		chain: chain!,
+		verificationHash,
+		chain,
 		apiKey,
 		...(env.ZKMONEY_PREDICATE_BASE_URL
 			? { baseUrl: env.ZKMONEY_PREDICATE_BASE_URL }
@@ -126,6 +133,24 @@ export function screenerFor(rt: Runtime): AddressScreener {
 			"note: no ZKMONEY_PREDICATE_* is set, so the recipient is not screened before the burn",
 		);
 	return passThroughScreener;
+}
+
+/**
+ * Refuses a recipient the screener blocks. A screener that cannot answer blocks too; `hint` says
+ * what to do about that.
+ */
+export async function screenRecipient(
+	rt: Runtime,
+	recipient: Address,
+	hint: string,
+): Promise<void> {
+	const verdict = await screenerFor(rt)
+		.screen(recipient)
+		.catch((err: unknown) =>
+			fail(`the recipient could not be screened: ${errorMessage(err)}`, hint),
+		);
+	if (!verdict.compliant)
+		fail(verdict.reason?.message ?? "this address cannot receive withdrawals");
 }
 
 /** The oxide-rails coordinates a burn settles against; a manifest without them has no exit. */
@@ -500,6 +525,86 @@ export interface WithdrawalHandle {
 export const newWithdrawalId = () =>
 	`wd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+/** A withdrawal that is screened, quoted and covered by the balance. */
+interface WithdrawalPlan {
+	recipient: WithdrawRecipient;
+	amount: ParsedAmount;
+	quote: WithdrawalQuote;
+	proverTip: bigint;
+}
+
+/** The burn of a planned withdrawal, its record seeded with what the plan quoted. */
+async function burnWithdrawal(
+	rt: Runtime,
+	plan: WithdrawalPlan,
+	onStage: (stage: WithdrawStage) => void,
+): Promise<WithdrawalHandle> {
+	const { recipient, amount, quote, proverTip } = plan;
+	const tokenService = await rt.tokenService();
+	const token = await tokenService.fetchTokenInformation();
+	const { unlocked, account } = await rt.account();
+	const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);
+	const swap = await planSwapLeg(
+		rt,
+		quote,
+		recipient.address,
+		amount.atomic,
+		proverTip,
+	);
+	const swapFields = swapRecordFields(swap, quote.swap);
+	const exit = {
+		l1Recipient: EthAddress.fromString(
+			withdrawalRecipients({ recipient: recipient.address, ...swapFields })
+				.release,
+		),
+		withdrawal: withdrawalOptions(rt, swap),
+	};
+	const operationId = nextOperationId("withdraw");
+	const { record, mined } = await runBurn(rt, {
+		operationId,
+		record: {
+			recipient: recipient.address,
+			recipientProvenance: "saved-recipient",
+			recipientAlias: recipient.alias,
+			amount: formatUnits(amount.atomic, token.decimals),
+			rawAmount: amount.atomic.toString(),
+			relayerTip: WITHDRAW_RELAYER_TIP.toString(),
+			proverTip: proverTip.toString(),
+			withdrawalFee: quote.fee.withdrawalFee.toString(),
+			tokenSymbol: token.symbol,
+			tokenDecimals: token.decimals,
+			phase: "submitting",
+			startTime: Date.now(),
+			deployment: currentDeployment(rt),
+			...swapFields,
+		},
+		burn: (_record, onTxHash) => {
+			onStage("proving");
+			return tokenService.exitToL1PrivateSponsored(
+				exit.l1Recipient,
+				amount.atomic.toString(),
+				sponsor,
+				{
+					operationId,
+					userAccount: account,
+					useRawAmount: true,
+					proverTip,
+					withdrawal: exit.withdrawal,
+					onTxHash,
+				},
+			);
+		},
+	});
+	if (mined && sponsor.subscribe) noteSubscribed(account, sponsor);
+	onStage("submitting");
+	return {
+		localId: record.localId,
+		operationId,
+		l2TxHash: record.l2TxHash,
+		outcome: mined ? "mined" : "submitted",
+	};
+}
+
 export async function withdraw(
 	rt: Runtime,
 	input: WithdrawInput,
@@ -546,18 +651,12 @@ export async function withdraw(
 		if (!record) fail(`withdrawal "${id}" has no record in the store`);
 		return { id, handle: done, record, replayed: replay.replayed };
 	}
-	const { unlocked, account } = await rt.account();
-	// Screened at the commit point, before any record exists; a screener that cannot answer blocks.
-	const verdict = await screenerFor(rt)
-		.screen(recipient.address)
-		.catch((err: unknown) =>
-			fail(
-				`the recipient could not be screened: ${err instanceof Error ? err.message : String(err)}`,
-				"try again; a withdrawal to an unscreened address would burn and never release",
-			),
-		);
-	if (!verdict.compliant)
-		fail(verdict.reason?.message ?? "this address cannot receive withdrawals");
+	// Screened at the commit point, before any record exists.
+	await screenRecipient(
+		rt,
+		recipient.address,
+		"try again; a withdrawal to an unscreened address would burn and never release",
+	);
 	const faster = input.faster ? await quoteFasterProof(rt) : undefined;
 	const proverTip = faster?.proverTip ?? 0n;
 	const quote = await quoteWithdrawal(
@@ -575,82 +674,12 @@ export async function withdraw(
 				token.symbol,
 			)}`,
 		);
-	const balance = await tokenService.getBalance();
-	if (balance < amount.atomic)
-		fail(
-			`the balance is ${formatAmount(balance, token.decimals, token.symbol)}, below ${formatAmount(
-				amount.atomic,
-				token.decimals,
-				token.symbol,
-			)}`,
-		);
+	requireBalance(await tokenService.getBalance(), amount.atomic, token);
 	const handle = await records.once<WithdrawalHandle>(
 		WITHDRAWAL_KIND,
 		id,
 		args,
-		async () => {
-			const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);
-			const swap = await planSwapLeg(
-				rt,
-				quote,
-				recipient.address,
-				amount.atomic,
-				proverTip,
-			);
-			const seed = {
-				recipient: recipient.address,
-				...swapRecordFields(swap, quote.swap),
-			};
-			const exit = {
-				l1Recipient: EthAddress.fromString(withdrawalRecipients(seed).release),
-				amount: amount.atomic.toString(),
-				withdrawal: withdrawalOptions(rt, swap),
-			};
-			const operationId = nextOperationId("withdraw");
-			const { record, mined } = await runBurn(rt, {
-				operationId,
-				record: {
-					recipient: recipient.address,
-					recipientProvenance: "saved-recipient",
-					recipientAlias: recipient.alias,
-					amount: formatUnits(amount.atomic, token.decimals),
-					rawAmount: amount.atomic.toString(),
-					relayerTip: WITHDRAW_RELAYER_TIP.toString(),
-					proverTip: proverTip.toString(),
-					withdrawalFee: quote.fee.withdrawalFee.toString(),
-					tokenSymbol: token.symbol,
-					tokenDecimals: token.decimals,
-					phase: "submitting",
-					startTime: Date.now(),
-					deployment: currentDeployment(rt),
-					...swapRecordFields(swap, quote.swap),
-				},
-				burn: (_record, onTxHash) => {
-					onStage("proving");
-					return tokenService.exitToL1PrivateSponsored(
-						exit.l1Recipient,
-						exit.amount,
-						sponsor,
-						{
-							operationId,
-							userAccount: account,
-							useRawAmount: true,
-							proverTip,
-							withdrawal: exit.withdrawal,
-							onTxHash,
-						},
-					);
-				},
-			});
-			if (mined && sponsor.subscribe) noteSubscribed(account, sponsor);
-			onStage("submitting");
-			return {
-				localId: record.localId,
-				operationId,
-				l2TxHash: record.l2TxHash,
-				outcome: mined ? "mined" : "submitted",
-			};
-		},
+		() => burnWithdrawal(rt, { recipient, amount, quote, proverTip }, onStage),
 	);
 	const record = await store.get(handle.result.localId);
 	if (!record) fail("the withdrawal record vanished after the burn");
@@ -705,6 +734,28 @@ export function phaseLabel(record: WithdrawalRecord, now = Date.now()): string {
 		: status;
 }
 
+/** Decimal places that show a swap's output: a dollar token's cents, and ETH to its millionth. */
+const outputPlaces = (asset: string) => (asset === "ETH" ? 6 : 2);
+
+/** What reaches the recipient: the swap's output when the record swaps, else the amount less its fee. */
+function received(record: WithdrawalRecord): string | undefined {
+	const swap = swapWithdrawalAmounts(record);
+	if (!swap || !record.swapOutput) {
+		const amounts = withdrawalAmounts(record);
+		return amounts.feeKnown
+			? formatAmount(amounts.netAtomic, DEFAULT_DECIMALS, record.tokenSymbol)
+			: undefined;
+	}
+	return swap.estimate
+		? `about ${formatAmount(
+				swap.estimate.outAtomic,
+				swap.estimate.outDecimals,
+				record.swapOutput,
+				outputPlaces(record.swapOutput),
+			)}`
+		: `${record.swapOutput}, amount set by the swap`;
+}
+
 /** The lines `withdraw` and `withdrawals get` print for one record. */
 export function withdrawalSummary(
 	record: WithdrawalRecord,
@@ -726,20 +777,7 @@ export function withdrawalSummary(
 				? formatAmount(fee.feeAtomic, DEFAULT_DECIMALS, symbol)
 				: undefined,
 		],
-		[
-			"Receives",
-			swap
-				? swap.estimate
-					? `about ${formatAmount(
-							swap.estimate.outAtomic,
-							swap.estimate.outDecimals,
-							record.swapOutput!,
-						)}`
-					: `${record.swapOutput}, amount set by the swap`
-				: amounts.feeKnown
-					? formatAmount(amounts.netAtomic, DEFAULT_DECIMALS, symbol)
-					: undefined,
-		],
+		["Receives", received(record)],
 		["To", to],
 		[
 			"Escrow",
@@ -831,12 +869,13 @@ export async function waitForWithdrawal(
 ): Promise<WithdrawalRecord> {
 	const { withdrawals: store } = stores(rt.storage);
 	const tracker = await withdrawalTracker(rt);
-	let record = await store.get(localId);
-	if (!record) fail(`no withdrawal ${localId}`);
+	const first = await store.get(localId);
+	if (!first) fail(`no withdrawal ${localId}`);
+	let record: WithdrawalRecord = first;
 	return follow(
 		async () => {
 			await tracker.syncOnce();
-			record = (await store.get(localId)) ?? record!;
+			record = (await store.get(localId)) ?? record;
 			return record;
 		},
 		{
@@ -847,6 +886,3 @@ export async function waitForWithdrawal(
 		},
 	);
 }
-
-/** The tracker keeps no timer: nothing holds the process open. */
-export async function stopTracking(_rt: Runtime): Promise<void> {}

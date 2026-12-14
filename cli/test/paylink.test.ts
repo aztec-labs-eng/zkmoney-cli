@@ -3,12 +3,11 @@ import {
 	DEFAULT_CONTRACTS,
 	PAYLINK_CANCEL_MARGIN_SECONDS,
 } from "@obsidion/core/constants";
-import type { PaylinkRecord } from "../src/frontCore.ts";
 import { encodePaylinkInline } from "@obsidion/sdk";
 import { describe, expect, it } from "vitest";
-import { allowanceCovers } from "../src/frontCore.ts";
+import { allowanceCovers, type PaylinkRecord } from "../src/frontCore.ts";
+import { allowanceLine } from "../src/runtime/allowance.ts";
 import {
-	allowanceLine,
 	creatorAction,
 	isEmailLink,
 	linkUrl,
@@ -27,13 +26,16 @@ const fragment = encodePaylinkInline({
 });
 
 describe("walletOrigin", () => {
-	it("picks the web wallet for the network, or the override", () => {
+	it("picks the profile's web wallet, or the override", () => {
 		expect(walletOrigin("mainnet", {})).toBe("https://wallet.zk.money");
 		expect(walletOrigin("sandbox", {})).toBe("http://localhost:5173");
 		expect(
 			walletOrigin("mainnet", { ZKMONEY_WALLET_URL: "https://my.wallet/" }),
 		).toBe("https://my.wallet");
-		expect(linkUrl("testnet", "abc")).toBe("https://staging.zk.money/link#abc");
+		expect(linkUrl("staging", "abc")).toBe(
+			"https://wallet.staging.zk.money/link#abc",
+		);
+		expect(linkUrl("dev", "abc")).toBe("https://wallet.dev.zk.money/link#abc");
 	});
 });
 

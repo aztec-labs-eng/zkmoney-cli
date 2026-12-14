@@ -3,20 +3,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EthAddress } from "@aztec-labs/aztec.js/addresses";
 import { createPXE } from "@aztec-labs/pxe/server";
-import { WITHDRAW_RELAYER_TIP } from "@obsidion/core/constants";
 import {
 	swappedAtFloor,
 	swappedAtPeg,
 } from "@obsidion/app-client/withdraw_escrows/escrow_withdrawal.js";
+import { WITHDRAW_RELAYER_TIP } from "@obsidion/core/constants";
 import type { Address } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { unlockAccount } from "../src/keystore/keystore.ts";
 import { bootReadOnly, type ReadOnlyRuntime } from "../src/runtime/boot.ts";
 import {
+	type BridgeQuote,
 	quoteBridgeTransfer,
 	quoteSummary,
-	type BridgeQuote,
 } from "../src/runtime/bridge.ts";
+import { bigMax } from "../src/runtime/depositFacts.ts";
 
 const DAI_UNIT = 10n ** 18n;
 const USDC_UNIT = 10n ** 6n;
@@ -118,16 +119,16 @@ vi.mock("@obsidion/core/oxide", async (importOriginal) => ({
 }));
 
 const DAI = "0x6B175474E89094C44Da98b954EedeAC495271d0F" as Address;
-const FEED = ("0x" + "5f".repeat(20)) as Address;
-const EXECUTOR = ("0x" + "e1".repeat(20)) as Address;
+const FEED = `0x${"5f".repeat(20)}` as Address;
+const EXECUTOR = `0x${"e1".repeat(20)}` as Address;
 const RECIPIENT = "0x000000000000000000000000000000000000dEaD";
 const TUPLE = {
 	token: DAI,
 	portal: "0xdf410ad448A0f7165181FBdB32f8896f4a0d9449",
 	plainWithdrawalExecutor: EXECUTOR,
-	withdrawalSubsidy: "0x" + "51".repeat(20),
-	operationExecutor: "0x" + "0e".repeat(20),
-	proverSubsidy: "0x" + "9b".repeat(20),
+	withdrawalSubsidy: `0x${"51".repeat(20)}`,
+	operationExecutor: `0x${"0e".repeat(20)}`,
+	proverSubsidy: `0x${"9b".repeat(20)}`,
 };
 const CONFIG = {
 	network: "mainnet",
@@ -153,7 +154,13 @@ const CONFIG = {
 
 /** Anything but these on the runtime, or anything but a contract read on L1, fails the quote. */
 const READS = ["config", "network", "node", "tuple", "l1", "l1Chain"];
-function readOnlyRuntime(l1Calls: string[]): ReadOnlyRuntime {
+function readOnlyRuntime(
+	l1Calls: string[],
+	deployment: { config: object; tuple: object } = {
+		config: CONFIG,
+		tuple: TUPLE,
+	},
+): ReadOnlyRuntime {
 	const l1 = new Proxy(
 		{
 			readContract: async ({ functionName }: { functionName: string }) =>
@@ -180,10 +187,10 @@ function readOnlyRuntime(l1Calls: string[]): ReadOnlyRuntime {
 	);
 	return new Proxy(
 		{
-			config: CONFIG,
+			config: deployment.config,
 			network: "mainnet",
 			node: untouchable,
-			tuple: TUPLE,
+			tuple: deployment.tuple,
 			l1,
 			l1Chain: {},
 		},
@@ -318,18 +325,18 @@ describe("bridges quote: fees", () => {
 	});
 
 	it("takes the route that delivers the most at the floor", async () => {
-		const [best, across, cctp] = await Promise.all(
-			[undefined, "across", "cctp"].map((via) =>
-				quoteOf({ amount: "50", chain: "base", via }),
-			),
-		);
-		expect(best!.minReceived).toBe(
-			across!.minReceived > cctp!.minReceived
-				? across!.minReceived
-				: cctp!.minReceived,
-		);
+		const quoteVia = (via?: string) =>
+			quoteOf({ amount: "50", chain: "base", via });
+		const [best, across, cctp] = await Promise.all([
+			quoteVia(),
+			quoteVia("across"),
+			quoteVia("cctp"),
+		]);
+		expect(best.minReceived).toBe(bigMax(across.minReceived, cctp.minReceived));
 	});
+});
 
+describe("bridges quote: summary", () => {
 	it("prints each item, the proof's wait both ways, and when it was priced", async () => {
 		const quoted = await quoteBridgeTransfer(readOnlyRuntime([]), {
 			amount: "50",
@@ -414,6 +421,39 @@ describe("bridges quote: refusals", () => {
 		await expect(
 			quoteOf({ amount: "5", chain: "base", to: "bob" } as never),
 		).rejects.toThrow(/is not an address/);
+	});
+});
+
+describe("bridges quote: escrow factory", () => {
+	const factories = {
+		acrossBridgeEscrowFactory: `0x${"a1".repeat(20)}`,
+		cctpBridgeEscrowFactory: `0x${"c2".repeat(20)}`,
+	};
+	const quoteWith = async (tuple: object, via: string) =>
+		(
+			await quoteBridgeTransfer(
+				readOnlyRuntime([], {
+					config: { ...CONFIG, bridgeEscrowFactories: {} },
+					tuple,
+				}),
+				{ amount: "50", to: RECIPIENT, chain: "base", via },
+			)
+		).quote;
+
+	it("is the deployment's own when no setting names one", async () => {
+		const tuple = { ...TUPLE, ...factories };
+		expect((await quoteWith(tuple, "across")).factory.toLowerCase()).toBe(
+			factories.acrossBridgeEscrowFactory,
+		);
+		expect((await quoteWith(tuple, "cctp")).factory.toLowerCase()).toBe(
+			factories.cctpBridgeEscrowFactory,
+		);
+	});
+
+	it("fails by name when the deployment has none", async () => {
+		await expect(quoteWith(TUPLE, "cctp")).rejects.toThrow(
+			"the mainnet manifest names no CCTP escrow factory",
+		);
 	});
 });
 

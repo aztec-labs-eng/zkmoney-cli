@@ -1,8 +1,8 @@
 /**
  * Where the CLI's settings come from, in order: a command flag, an environment variable, the chosen
- * network's settings file, the home's settings file, then the config profile for the network (which
+ * profile's settings file, the home's settings file, then the profile's config document (which
  * carries the node, L1 RPC, account service and oxide manifest for that deployment). The home's file
- * names the network in use; each network's file holds what differs per deployment, such as the
+ * names the profile in use; each profile's file holds what differs per deployment, such as the
  * node's API key. Every resolved value remembers its source so `config show` can say why the CLI
  * points where it points.
  */
@@ -14,24 +14,23 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { z } from "zod";
 import {
+	type ConfigProfile,
 	fetchConfigProfile,
 	pinnedProfileUrl,
 	resolveVersion,
 	toContractServiceConfig,
-	type ConfigProfile,
 } from "@obsidion/config-client";
 import type {
 	ContractServiceConfig,
 	OxideEnvProfile,
 } from "@obsidion/core/types";
-
-const STAGING = "https://cdn.staging.zk.money/profiles/v6/current.json";
+import { z } from "zod";
 
 /**
  * The profiles the CLI knows by name, the network each runs on, and with `dir` a directory of its own when it shares
- * its network with another profile. `testnet` is staging's other name; dev runs on staging's network.
+ * its network with another profile or goes by another name. Staging is a second deployment on mainnet; dev is the
+ * testnet one.
  */
 export const PROFILES: Record<
 	string,
@@ -41,8 +40,11 @@ export const PROFILES: Record<
 		url: "https://cdn.zk.money/profiles/v6/current.json",
 		network: "mainnet",
 	},
-	staging: { url: STAGING, network: "testnet" },
-	testnet: { url: STAGING, network: "testnet" },
+	staging: {
+		url: "https://cdn.staging.zk.money/profiles/v6/current.json",
+		network: "mainnet",
+		dir: "staging",
+	},
 	dev: {
 		url: "https://cdn.dev.zk.money/profiles/v6/current.json",
 		network: "testnet",
@@ -153,7 +155,7 @@ export function readSettingsFile(path: string): Settings {
 export function writeSettingsFile(path: string, settings: Settings): void {
 	mkdirSync(dirname(path), { recursive: true });
 	const tmp = `${path}.tmp`;
-	writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n");
+	writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`);
 	renameSync(tmp, path);
 }
 

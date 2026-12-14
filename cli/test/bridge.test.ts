@@ -1,19 +1,21 @@
 import { WITHDRAW_RELAYER_TIP } from "@obsidion/core/constants";
 import {
-	predictAcrossBridgeEscrowAddressLocally,
 	type AcrossBridgeEscrowArgs,
+	predictAcrossBridgeEscrowAddressLocally,
 } from "@obsidion/l1-contracts/across_bridge_on_withdraw.js";
 import {
+	type CctpBridgeEscrowArgs,
 	CctpBridgeRoute,
 	CctpFinality,
 	predictCctpBridgeEscrowAddressLocally,
-	type CctpBridgeEscrowArgs,
 } from "@obsidion/l1-contracts/cctp_bridge_on_withdraw.js";
 import type { Address, Hex } from "viem";
 import { describe, expect, it } from "vitest";
 import type { WithdrawalRecord } from "../src/frontCore.ts";
 import { CliError } from "../src/output.ts";
 import {
+	type BridgeTransfer,
+	type BridgeView,
 	bridgeRoutes,
 	bridgeState,
 	bridgeSummary,
@@ -21,8 +23,6 @@ import {
 	parseChain,
 	routesTo,
 	storedArgs,
-	type BridgeTransfer,
-	type BridgeView,
 } from "../src/runtime/bridge.ts";
 import { follow } from "../src/runtime/withdraw.ts";
 
@@ -71,8 +71,8 @@ describe("bridge routes", () => {
 
 const ACROSS_FACTORY = "0x0aacb86083fb4c17c92c95f9b718f711b63d1987" as Address;
 const CCTP_FACTORY = "0x9beedf5117bdb9f3cd9d45f56a873ec87ab13b0d" as Address;
-const nonce = ("0x" + "11".repeat(32)) as Hex;
-const recoveryCommitment = ("0x" + "22".repeat(32)) as Hex;
+const nonce = `0x${"11".repeat(32)}` as Hex;
+const recoveryCommitment = `0x${"22".repeat(32)}` as Hex;
 const recipient = "0x000000000000000000000000000000000000dEaD" as Address;
 
 const acrossArgs: AcrossBridgeEscrowArgs = {
@@ -120,7 +120,7 @@ describe("escrow args in the store", () => {
 const cut = 100_000_000_000_000_000n;
 const record: WithdrawalRecord = {
 	localId: "wdraw_1",
-	recipient: ("0x" + "4".repeat(40)) as Address,
+	recipient: `0x${"4".repeat(40)}` as Address,
 	recipientProvenance: "saved-recipient",
 	amount: "50",
 	rawAmount: (50n * 10n ** 18n).toString(),
@@ -130,7 +130,7 @@ const record: WithdrawalRecord = {
 	tokenDecimals: 18,
 	phase: "finalizing_l1",
 	startTime: 1_700_000_000_000,
-	l2TxHash: ("0x" + "0a".repeat(32)) as Hex,
+	l2TxHash: `0x${"0a".repeat(32)}` as Hex,
 	phaseEnteredAt: 1_700_000_000_000,
 };
 const transfer: BridgeTransfer = {
@@ -142,7 +142,7 @@ const transfer: BridgeTransfer = {
 	amount: (50n * 10n ** 18n).toString(),
 	withdrawalLocalId: "wdraw_1",
 	factory: ACROSS_FACTORY,
-	escrow: ("0x" + "4".repeat(40)) as Address,
+	escrow: `0x${"4".repeat(40)}` as Address,
 	escrowArgs: storedArgs(acrossArgs),
 	escrowTip: (880n * 10n ** 15n).toString(),
 	bridgeFee: "10000",
@@ -159,7 +159,7 @@ const view = (
 	transfer: { ...transfer, ...over },
 	record: { ...record, ...rec },
 });
-const runTxHash = ("0x" + "0b".repeat(32)) as Hex;
+const runTxHash = `0x${"0b".repeat(32)}` as Hex;
 
 describe("bridgeState", () => {
 	const done = { phase: "done" as const, endTime: record.startTime };
@@ -262,7 +262,7 @@ describe("follow", () => {
 	it("reports each change once and stops when done", async () => {
 		const ticks = ["a", "a", "b", "done"];
 		const seen: string[] = [];
-		const last = await follow(async () => ticks.shift()!, {
+		const last = await follow(async () => ticks.shift() ?? "done", {
 			key: (value) => value,
 			done: (value) => value === "done",
 			onChange: (value) => seen.push(value),

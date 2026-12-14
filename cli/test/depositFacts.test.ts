@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { parseUnits } from "viem";
 import { Network } from "@obsidion/core/constants";
+import { parseUnits } from "viem";
+import { describe, expect, it } from "vitest";
 import type { SipaDeposit } from "../src/frontCore.ts";
 import {
 	depositPhaseLabel,

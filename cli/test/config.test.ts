@@ -6,7 +6,6 @@ import {
 	describeSettings,
 	dirOf,
 	getSetting,
-	loadConfig,
 	networkOf,
 	profileOf,
 	readSettings,
@@ -53,7 +52,7 @@ describe("settings", () => {
 		expect(cleared.node).toBeUndefined();
 	});
 
-	it("keeps each network's node key apart, over values the home file gives every network", () => {
+	it("keeps each profile's node key apart, over values the home file gives every profile", () => {
 		const dir = home();
 		writeSettingsFile(settingsPath(dir), {
 			profile: "staging",
@@ -62,13 +61,13 @@ describe("settings", () => {
 		writeSettingsFile(settingsPath(dir, "mainnet"), {
 			node: { apiKey: "mainnet-key" },
 		});
-		writeSettingsFile(settingsPath(dir, "testnet"), {
+		writeSettingsFile(settingsPath(dir, "staging"), {
 			node: { apiKey: "staging-key" },
 		});
 		expect(getSetting(readSettings(dir, "mainnet"), "node.apiKey")).toBe(
 			"mainnet-key",
 		);
-		expect(getSetting(readSettings(dir, "testnet"), "node.apiKey")).toBe(
+		expect(getSetting(readSettings(dir, "staging"), "node.apiKey")).toBe(
 			"staging-key",
 		);
 		expect(getSetting(readSettings(dir, "mainnet"), "l1.rpc")).toBe(
@@ -92,20 +91,17 @@ describe("settings", () => {
 		expect(profileOf(dir, "mainnet")).toBe("mainnet");
 	});
 
-	it("runs staging and testnet on the one testnet network", () => {
-		expect(networkOf("staging")).toBe("testnet");
-		expect(networkOf("testnet")).toBe("testnet");
+	it("runs staging on mainnet and dev on testnet", () => {
 		expect(networkOf("mainnet")).toBe("mainnet");
+		expect(networkOf("staging")).toBe("mainnet");
+		expect(networkOf("dev")).toBe("testnet");
 		expect(networkOf("custom")).toBe("custom");
 	});
 
-	it("runs dev on the testnet network, in a directory of its own", () => {
-		expect(networkOf("dev")).toBe("testnet");
-		expect([dirOf("dev"), dirOf("staging"), dirOf("custom")]).toEqual([
-			"dev",
-			"testnet",
-			"custom",
-		]);
+	it("gives each profile a directory of its own", () => {
+		expect(
+			["mainnet", "staging", "dev", "custom"].map((profile) => dirOf(profile)),
+		).toEqual(["mainnet", "staging", "dev", "custom"]);
 	});
 
 	it("rejects a value the schema refuses", () => {

@@ -5,34 +5,35 @@ description: Operate a zk.money wallet from the terminal or from an agent - regi
 
 # zkmoney CLI
 
-`zkmoney` is a node CLI over the zk.money wallet SDK. It talks to Ethereum mainnet and Aztec mainnet by default, keeps its account under `~/.zkmoney/<network>/` and each rollup's PXE and records under `~/.zkmoney/<network>/rollup-<version>/`, and prints plain text meant to be read; there is no JSON mode. Amounts are decimal strings in the asset's units (`"12.50"`), never base units.
+`zkmoney` is a node CLI over the zk.money wallet SDK. It talks to Ethereum mainnet and Aztec mainnet by default, keeps its account under `~/.zkmoney/<profile>/` and each rollup's PXE and records under `~/.zkmoney/<profile>/rollup-<version>/`, and prints plain text meant to be read; there is no JSON mode. Amounts are decimal strings in the asset's units (`"12.50"`), never base units.
 
 Install it on macOS or Linux (needs Node.js 22 or later and a signed-in `gh`) with `gh release download -R aztec-labs-eng/zkmoney-cli -p install.sh -O - | sh`, which puts `zkmoney` in `~/.local/bin`. From a source checkout (see the README), `cli/bin/zkmoney.mjs <command>` runs it from source. Add `ZKMONEY_DEBUG=1` to see the SDK's own logs.
 
-The Aztec node each profile names sits behind a gateway key: save it once per network (see Networks) before the first command that touches the chain.
+The Aztec node each profile names sits behind a gateway key: save it once per profile (see Networks) before the first command that touches the chain.
 
 ## Networks
 
 | Profile | Chains | Config profile |
 | --- | --- | --- |
 | `mainnet` (default) | Ethereum and Aztec mainnet | `https://cdn.zk.money/profiles/v6/current.json` |
-| `staging` (also `testnet`) | Sepolia and Aztec testnet | `https://cdn.staging.zk.money/profiles/v6/current.json` |
-| `dev` | Sepolia and Aztec testnet, on the dev deployments | `https://cdn.dev.zk.money/profiles/v6/current.json` |
+| `staging` | Ethereum and Aztec mainnet, on the staging deployment | `https://cdn.staging.zk.money/profiles/v6/current.json` |
+| `dev` | Sepolia and Aztec testnet | `https://cdn.dev.zk.money/profiles/v6/current.json` |
 
-The config profile carries the node, the L1 RPC, the account service and the contracts. It does not carry the key for Aztec Labs' node gateway, which answers 403 without one, so save each network's key once. On mainnet, also set your own Ethereum RPC: the profile's public one answers only recent blocks, and `balance`, deposits and registration scan older logs. Every setting but `profile` is kept per network:
+The config profile carries the node, the L1 RPC, the account service and the contracts. It does not carry the key for Aztec Labs' node gateway, which answers 403 without one, so save each profile's key once. Also set your own Ethereum RPC: each profile's public one answers only recent blocks, and `balance`, deposits and registration scan older logs. Every setting but `profile` is kept per profile:
 
 ```sh
 zkmoney --profile mainnet config set node.apiKey <mainnet node key>
 zkmoney --profile mainnet config set l1.rpc <an Ethereum RPC that serves historical logs>
-zkmoney --profile staging config set node.apiKey <staging node key>
-zkmoney config set profile staging     # use staging from now on; `zkmoney config unset profile` returns to mainnet
+zkmoney --profile dev config set node.apiKey <testnet node key>
+zkmoney --profile dev config set l1.rpc <a Sepolia RPC that serves historical logs>
+zkmoney config set profile dev         # use dev from now on; `zkmoney config unset profile` returns to mainnet
 ```
 
-The CLI builds against the wallet release mainnet runs (obsidion-wallet v0.1.28). It reads the per-type SIPA factories that release's manifest publishes: deposit addresses come from the deposit factory and registration addresses from the registration factory. The mainnet account service does not serve some countries and regions; from one of those, `register` stops at the claim with a 403 and says so.
+The CLI builds against zkmoney v0.1.32. It reads the per-type SIPA factories that release's manifest publishes: deposit addresses come from the deposit factory and registration addresses from the registration factory. The mainnet account service does not serve some countries and regions; from one of those, `register` stops at the claim with a 403 and says so.
 
-`--profile` picks a network for one command and `ZKMONEY_PROFILE` for a shell. Each network keeps its own account under `~/.zkmoney/<network>/`, and dev under `~/.zkmoney/dev/` although it shares staging's network, so its first use starts with `account init`. `node.url` can point at any other Aztec node on the same network instead, with no key.
+`--profile` picks a profile for one command and `ZKMONEY_PROFILE` for a shell. Each profile keeps its own account and settings under `~/.zkmoney/<profile>/`, staging too although it shares mainnet's chains, so its first use starts with `account init`. `node.url` can point at any other Aztec node on the same network instead, with no key: Aztec's public ones are `https://aztec-mainnet.drpc.org` and `https://aztec-testnet.drpc.org`.
 
-The staging key is the Preview environment's variable: `gh variable get WEB_WALLET_PREVIEW_NODE_API_KEY --env Preview -R aztec-labs-eng/obsidion-wallet`. The mainnet key is the production wallet's `WEB_WALLET_NODE_API_KEY` secret.
+The testnet key is the Preview environment's variable: `gh variable get WEB_WALLET_PREVIEW_NODE_API_KEY --env Preview -R aztec-labs-eng/zkmoney`. The mainnet key is the production wallet's `WEB_WALLET_NODE_API_KEY` secret; staging's profile names the same node, so it takes the same key.
 
 **Testing against mainnet** moves real funds, so keep amounts small:
 
@@ -157,11 +158,11 @@ zkmoney contacts remove bob
 
 ```sh
 zkmoney config show                       # value and source of every setting
-zkmoney config set node.url https://…     # pin one for this network; flag > env > file > profile
+zkmoney config set node.url https://…     # pin one for this profile; flag > env > file > profile
 zkmoney config unset node.url
 ```
 
-Keys: `profile`, `profileUrl`, `node.url`, `node.apiKey`, `l1.rpc`, `accountService.url`, `addresses.{registry,portal,token,claimFpc,acrossBridgeEscrowFactory,cctpBridgeEscrowFactory}`, `defaults.{asset,withdrawAsset}`. `profile` is kept for the home (`~/.zkmoney/config.json`); `config set` keeps every other key for the network in use (`~/.zkmoney/<network>/config.json`). Environment equivalents are `ZKMONEY_<KEY>` (`ZKMONEY_NODE_URL`, `ZKMONEY_L1_RPC`, …). `--home <dir>` moves everything.
+Keys: `profile`, `profileUrl`, `node.url`, `node.apiKey`, `l1.rpc`, `accountService.url`, `addresses.{registry,portal,token,claimFpc,acrossBridgeEscrowFactory,cctpBridgeEscrowFactory}`, `defaults.{asset,withdrawAsset}`. `profile` is kept for the home (`~/.zkmoney/config.json`); `config set` keeps every other key for the profile in use (`~/.zkmoney/<profile>/config.json`). Environment equivalents are `ZKMONEY_<KEY>` (`ZKMONEY_NODE_URL`, `ZKMONEY_L1_RPC`, …). `--home <dir>` moves everything.
 
 ## Reading the output
 

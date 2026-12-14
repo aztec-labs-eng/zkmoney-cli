@@ -6,57 +6,58 @@
  * message the registration sweep emitted, found by scanning the Inbox. Both prove the master
  * secret's bootstrap key, so nothing here needs a stored secret beyond the account itself.
  */
-import { stores } from "./stores.ts";
+
 import { EthAddress } from "@aztec-labs/aztec.js/addresses";
 import { Fr } from "@aztec-labs/aztec.js/fields";
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address";
-import {
-	concatHex,
-	keccak256,
-	toBytes,
-	toHex,
-	type Address,
-	type Hex,
-} from "viem";
 import {
 	DEFAULT_CONTRACTS,
 	L2_BINDING_MESSAGE_PREFIX,
 } from "@obsidion/core/constants";
 import {
-	composeWireNameHash,
-	createOxideL1Reader,
-	deriveBootstrapKey,
-	deriveBootstrapScalar,
-	requireVerifiedIdentity,
-	resolveOxideAccountFactory,
-	resolveOxideIdentity,
-	type BootstrapKeyProvider,
-	type IdentityGeneration,
-	type NameClaimRecord,
-	type OxideIdentityDeps,
-	type VerifiedOxideIdentity,
-} from "../frontCore.ts";
-import {
-	KIND_BY_ADDRESS,
 	bootstrapKeyProof,
+	type ClaimFpcGateWitness,
+	type ClaimFpcRailPolicy,
+	type ClaimSponsorContext,
 	claimFpcPolicySponsorsAnyCall,
 	findRegistrationMessage,
 	hasClaimFpcSubscription,
+	KIND_BY_ADDRESS,
 	loadClaimFpcPolicy,
 	loadClaimFpcPolicyAt,
+	type NameClaimWitness,
+	type ObsidionAccount,
+	type OxideAccountBinding,
 	readClaimFpcIdentityCatalog,
 	readNameClaimLog,
 	registerSponsorFpc,
 	registrationInbox,
-	type ClaimFpcGateWitness,
-	type ClaimFpcRailPolicy,
-	type ClaimSponsorContext,
-	type NameClaimWitness,
-	type ObsidionAccount,
-	type OxideAccountBinding,
 } from "@obsidion/sdk";
-import type { Runtime } from "./boot.ts";
+import {
+	type Address,
+	concatHex,
+	type Hex,
+	keccak256,
+	toBytes,
+	toHex,
+} from "viem";
+import {
+	type BootstrapKeyProvider,
+	composeWireNameHash,
+	createOxideL1Reader,
+	deriveBootstrapKey,
+	deriveBootstrapScalar,
+	type IdentityGeneration,
+	type NameClaimRecord,
+	type OxideIdentityDeps,
+	requireVerifiedIdentity,
+	resolveOxideAccountFactory,
+	resolveOxideIdentity,
+	type VerifiedOxideIdentity,
+} from "../frontCore.ts";
 import { fail } from "../output.ts";
+import type { Runtime } from "./boot.ts";
+import { stores } from "./stores.ts";
 
 /** The rail names the deployment declares; the manifest maps them to ids and gates. */
 export const RAIL_REGISTRATION_BROADCAST = "registration-broadcast";
@@ -193,7 +194,11 @@ export async function claimSponsorRail(
 		rt.contractService,
 		railName,
 	);
-	return { sponsor: await sponsorFor(rt, rail, fpcAddress!), rail };
+	if (!fpcAddress)
+		fail(
+			"the config profile carries no claimFpc address, so nothing can sponsor this account's transactions",
+		);
+	return { sponsor: await sponsorFor(rt, rail, fpcAddress), rail };
 }
 
 const subscribed = new Map<string, boolean>();

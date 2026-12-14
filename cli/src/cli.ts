@@ -8,18 +8,20 @@ import {
 } from "./commands/activity.ts";
 import { bridgeCommand, bridgesCommand } from "./commands/bridge.ts";
 import { configCommand } from "./commands/config.ts";
-import { depositsCommand } from "./commands/deposits.ts";
-import { registerCommand } from "./commands/register.ts";
 import { contactsCommand } from "./commands/contacts.ts";
+import { depositsCommand } from "./commands/deposits.ts";
 import { paylinkCommand } from "./commands/paylink.ts";
 import { paymentsCommand } from "./commands/payments.ts";
+import { registerCommand } from "./commands/register.ts";
 import { sendCommand } from "./commands/send.ts";
-import { withdrawCommand, withdrawalsCommand } from "./commands/withdraw.ts";
-import { setLoggingEnabled } from "./logging.ts";
-import { CliError, note, rpcRefusal } from "./output.ts";
+import { withdrawalsCommand, withdrawCommand } from "./commands/withdraw.ts";
+import { briefWarnings, setLoggingEnabled } from "./logging.ts";
+import { CliError, errorMessage, note, rpcRefusal } from "./output.ts";
 
-// front-core's machines log to stdout; only ZKMONEY_DEBUG lets that through the plain output.
+// front-core's machines log to stdout, and a warning carries its whole error; only ZKMONEY_DEBUG
+// lets either through the plain output.
 setLoggingEnabled(!!process.env.ZKMONEY_DEBUG);
+if (!process.env.ZKMONEY_DEBUG) briefWarnings();
 
 // A closed pipe (`zkmoney txs | head`) is not an error.
 process.stdout.on("error", (err: NodeJS.ErrnoException) => {
@@ -38,7 +40,7 @@ const program = new Command("zkmoney")
 	)
 	.option(
 		"--profile <name>",
-		"mainnet, staging (also: testnet), dev or sandbox (default mainnet)",
+		"mainnet, staging, dev or sandbox (default mainnet)",
 	)
 	.option("--node-url <url>", "Aztec node, overriding the profile")
 	.option("--l1-rpc <url>", "Ethereum RPC, overriding the profile")
@@ -65,14 +67,14 @@ program.parseAsync(process.argv).catch((err: unknown) => {
 	} else if (rpcRefusal(err)) {
 		note(`error: ${rpcRefusal(err)}`);
 		note(
-			"  set an Ethereum RPC that serves historical logs; `zkmoney config set l1.rpc <url>` saves one for this network",
+			"  set an Ethereum RPC that serves historical logs; `zkmoney config set l1.rpc <url>` saves one for this profile",
 		);
 	} else {
-		const message = err instanceof Error ? err.message : String(err);
+		const message = errorMessage(err);
 		note(`error: ${message}`);
 		if (/Error 40[13] from server/.test(message))
 			note(
-				"  the server wants a key; for the Aztec node, `zkmoney config set node.apiKey <key>` saves one for this network",
+				"  the server wants a key; for the Aztec node, `zkmoney config set node.apiKey <key>` saves one for this profile",
 			);
 		if (process.env.ZKMONEY_DEBUG && err instanceof Error)
 			note(err.stack ?? "");

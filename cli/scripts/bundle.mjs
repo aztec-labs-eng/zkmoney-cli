@@ -24,8 +24,8 @@ import { build } from "esbuild";
 
 const pkgDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(pkgDir, "..");
-// zkmoney-public, where scripts/setup.sh joined the CLI to the pnpm workspace.
-const workspace = join(repoRoot, ".public/zkmoney-public");
+// The wallet checkout, where scripts/setup.sh joined the CLI to the pnpm workspace.
+const workspace = join(repoRoot, ".public/zkmoney");
 const version = JSON.parse(
 	readFileSync(join(pkgDir, "package.json"), "utf8"),
 ).version;
@@ -73,7 +73,7 @@ relaxed.pnpm = {
 		libc: ["glibc"],
 	},
 };
-writeFileSync(rootManifest, JSON.stringify(relaxed, null, 2) + "\n");
+writeFileSync(rootManifest, `${JSON.stringify(relaxed, null, 2)}\n`);
 try {
 	run("pnpm", [
 		"--filter",
@@ -190,6 +190,7 @@ for (const entry of [
 	"release",
 	"scratch",
 	"bin/zkmoney.mjs",
+	"biome.json",
 	"tsconfig.json",
 	"vitest.config.ts",
 ])
@@ -324,4 +325,4 @@ writeFileSync(
 	join(outRoot, "SHA256SUMS"),
 	outputs.map((file) => `${sha256(file)}  ${basename(file)}\n`).join(""),
 );
-console.log("\n" + [...outputs, join(outRoot, "SHA256SUMS")].join("\n"));
+console.log(`\n${[...outputs, join(outRoot, "SHA256SUMS")].join("\n")}`);

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+	type Allowance,
 	allowanceFields,
 	allowanceLeft,
 	refillLine,
-	type Allowance,
 } from "../src/runtime/allowance.ts";
 
 const base: Allowance = {
@@ -22,8 +22,8 @@ describe("allowance", () => {
 			"97 sponsored transactions left in this window",
 		);
 		expect(rows["Most per window"]).toBe("100");
-		expect(rows["Subscribed"]).toBe("yes");
-		expect(rows["Refills"]).toMatch(
+		expect(rows.Subscribed).toBe("yes");
+		expect(rows.Refills).toMatch(
 			/^back to 100, every 1 day; once the uses run out, the first sponsored transaction after /,
 		);
 	});
@@ -40,8 +40,8 @@ describe("allowance", () => {
 		expect(rows["Sponsored uses"]).toBe(
 			"100, opens on the first sponsored transaction",
 		);
-		expect(rows["Subscribed"]).toBe("not yet");
-		expect(rows["Refills"]).toBe("back to 100, every 1 day");
+		expect(rows.Subscribed).toBe("not yet");
+		expect(rows.Refills).toBe("back to 100, every 1 day");
 	});
 
 	it("says a rail that never refills never does", () => {

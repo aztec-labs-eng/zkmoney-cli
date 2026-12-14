@@ -7,13 +7,11 @@
  * tx. Records live in front-core's SIPA deposit store over the file store, so the activity feed
  * reads them too.
  */
-import { isLoggingEnabled, setLoggingEnabled } from "../logging.ts";
+
 import { randomUUID } from "node:crypto";
 import { NO_FROM } from "@aztec-labs/aztec.js/account";
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address";
 import { TxHash } from "@aztec-labs/stdlib/tx";
-import { erc20Abi, formatUnits, parseAbi, type Address, type Hex } from "viem";
-import type { LegacySipaDeployArgs } from "@obsidion/l1-contracts/legacy_sipa.js";
 import { DEFAULT_CONTRACTS } from "@obsidion/core/constants";
 import {
 	loadOxideDeployment,
@@ -21,33 +19,34 @@ import {
 	type SipaIntentName,
 } from "@obsidion/core/oxide";
 import type { OxideEnvTuple } from "@obsidion/core/types";
+import type { LegacySipaDeployArgs } from "@obsidion/l1-contracts/legacy_sipa.js";
 import {
-	BroadcasterContract,
-	OxideSipaIntent,
-	OxideTokenContract,
-	sipaNullifierHidingKey,
-	sipaFactoryOf,
-	SipaSelfResolver,
 	assertSubsidySweepsSipa,
+	BroadcasterContract,
 	buildClaimSponsorPayload,
 	buildClaimSubscribePayload,
 	buildSipaSweepBroadcasts,
+	type ClaimSponsorContext,
 	chainEpochDay,
 	claimFpcSponsoredFee,
 	deriveSelfSipaSecret,
 	ensureContractRegisteredInPXE,
 	fetchSipaEvents,
-	getBroadcasterArtifact,
+	OxideSipaIntent,
+	OxideTokenContract,
 	readDeploymentTable,
 	readSipaFundingStatus,
 	readSipaPortalTerms,
-	selfSipaNonce,
-	type ClaimSponsorContext,
 	type SelfResolvedSipa,
 	type SipaDeployArgs,
 	type SipaFundingStatus,
+	SipaSelfResolver,
 	type SipaSweepRoute,
+	selfSipaNonce,
+	sipaFactoryOf,
+	sipaNullifierHidingKey,
 } from "@obsidion/sdk";
+import { type Address, erc20Abi, type Hex, parseAbi } from "viem";
 import {
 	claimSipaDeposits,
 	createOxideL1Reader,
@@ -59,45 +58,47 @@ import {
 	isSettledSipaPhase,
 	loadRecords,
 	resolveOxideAccountFactory,
+	type SipaClaimResult,
+	type SipaDeposit,
+	type SipaDeposits,
+	type SipaDiscoverySetup,
+	type SipaFundingToken,
+	type SipaRow,
+	type SipaScanResult,
 	scanSipaDeposits,
 	selfSipaResolverKeys,
 	setupSipaDiscovery,
 	sipaOriginOf,
 	sipaRows,
 	sipaSweepRoutes,
-	type SipaClaimResult,
-	type SipaDeposit,
-	type SipaDeposits,
-	type SipaDiscoverySetup,
-	type SipaScanResult,
-	type SipaFundingToken,
-	type SipaRow,
 } from "../frontCore.ts";
+import { isLoggingEnabled, setLoggingEnabled } from "../logging.ts";
+import { errorMessage, fail, note } from "../output.ts";
 import type { Runtime } from "./boot.ts";
 import { chainScans } from "./chain.ts";
-import { stores } from "./stores.ts";
-import { trackSubmission } from "./submission.ts";
-import { networkIdOf } from "./sync.ts";
 import {
-	RAIL_REGISTERED,
-	claimSponsorContext,
-	keysOf,
-	noteSubscribed,
-	type Keys,
-} from "./sponsor.ts";
-import {
-	DepositSlots,
-	depositScope,
-	readAllSlots,
-	type DepositSlot,
-} from "./depositSlots.ts";
-import {
+	bigMax,
+	type DepositPhaseLabel,
 	depositPhaseLabel,
 	feeScale,
 	sipaFundingTokens,
-	type DepositPhaseLabel,
 } from "./depositFacts.ts";
-import { fail, note } from "../output.ts";
+import {
+	type DepositSlot,
+	DepositSlots,
+	depositScope,
+	readAllSlots,
+} from "./depositSlots.ts";
+import {
+	claimSponsorContext,
+	type Keys,
+	keysOf,
+	noteSubscribed,
+	RAIL_REGISTERED,
+} from "./sponsor.ts";
+import { stores } from "./stores.ts";
+import { trackSubmission } from "./submission.ts";
+import { networkIdOf } from "./sync.ts";
 
 function field<K extends keyof OxideEnvTuple>(
 	tuple: OxideEnvTuple,
@@ -397,7 +398,6 @@ async function broadcast(
 	keys: Keys,
 	sponsor: ClaimSponsorContext,
 	derived: Derived,
-	tokens: DepositTokens,
 	onSubmitted: (txHash: Hex) => Promise<void>,
 ): Promise<string> {
 	const tuple = rt.tuple;
@@ -601,7 +601,7 @@ export async function createDeposit(
 		await slots.put(slot);
 		await recordDerivation(rt, derived, tokens);
 	}
-	const txHash = await broadcast(rt, keys, sponsor, derived, tokens, (hash) =>
+	const txHash = await broadcast(rt, keys, sponsor, derived, (hash) =>
 		slots.put({ ...slot, broadcastTxHash: hash }),
 	);
 	slot = { ...slot, published: true, broadcastTxHash: txHash };
@@ -627,15 +627,15 @@ async function quietly<T>(run: () => Promise<T>): Promise<T> {
 	}
 }
 
+const TX_AMOUNT_CAP_ABI = parseAbi([
+	"function TX_AMOUNT_CAP() view returns (uint256)",
+]);
+
 /**
  * One recipient-side pass: discover this account's `SIPA` events, scan each address for the L1
  * `Sweep`, claim every settled one into the PXE (a free utility simulation) and keep the records
  * current. `refreshBalance` runs after each claim; the caller's own tick covers it otherwise.
  */
-const TX_AMOUNT_CAP_ABI = parseAbi([
-	"function TX_AMOUNT_CAP() view returns (uint256)",
-]);
-
 export async function syncDeposits(
 	rt: Runtime,
 	opts: { refreshBalance?: () => Promise<void> } = {},
@@ -693,6 +693,7 @@ export async function syncDeposits(
 			now: () => Date.now(),
 			store,
 			node: rt.node as never,
+			wallet: rt.wallet,
 			recipient,
 			tuple: rt.tuple,
 			rows,
@@ -724,20 +725,23 @@ async function readFunding(
 	record: SipaDeposit,
 	facts: DepositFacts,
 ): Promise<{ token: SipaFundingToken; status: SipaFundingStatus }> {
-	let best: { token: SipaFundingToken; status: SipaFundingStatus } | undefined;
-	for (const token of facts.accepted) {
-		const status = await readSipaFundingStatus(rt.l1 as never, {
+	const statusOf = (token: SipaFundingToken) =>
+		readSipaFundingStatus(rt.l1 as never, {
 			sipa: record.sipaAddress,
 			token: token.address,
 			txAmountCap: facts.cap,
 			fee: bigMax(facts.fee, BigInt(record.registrationFee ?? 0)),
 			balanceScale: feeScale(facts.token, token),
 		});
-		if (!best || status.scaledBalance > best.status.scaledBalance)
+	const [first, ...rest] = facts.accepted;
+	let best = { token: first, status: await statusOf(first) };
+	for (const token of rest) {
+		if (best.status.sweepable) break;
+		const status = await statusOf(token);
+		if (status.sweepable || status.scaledBalance > best.status.scaledBalance)
 			best = { token, status };
-		if (status.sweepable) return { token, status };
 	}
-	return best!;
+	return best;
 }
 
 async function viewDeposit(
@@ -761,7 +765,7 @@ async function viewDeposit(
 			record,
 			slot,
 			label: depositPhaseLabel(record),
-			readError: err instanceof Error ? err.message : String(err),
+			readError: errorMessage(err),
 		};
 	}
 }
@@ -808,5 +812,3 @@ export async function getDepositView(
 	);
 	return { facts, view };
 }
-
-const bigMax = (a: bigint, b: bigint) => (a > b ? a : b);

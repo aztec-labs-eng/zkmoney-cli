@@ -4,7 +4,7 @@
  * arguments is refused. Kept in the same file store as the front-core stores.
  */
 import type { IStorageAdapter } from "../frontCore.ts";
-import { fail } from "../output.ts";
+import { errorMessage, fail } from "../output.ts";
 
 const PREFIX = "zkmoney.records/v1/";
 
@@ -27,13 +27,13 @@ export class Records {
 		kind: string,
 		key: string,
 	): Promise<OperationRecord<T> | undefined> {
-		const raw = await this.storage.getItem(PREFIX + kind + "/" + key);
+		const raw = await this.storage.getItem(`${PREFIX + kind}/${key}`);
 		return raw ? (JSON.parse(raw) as OperationRecord<T>) : undefined;
 	}
 
 	async put<T>(record: OperationRecord<T>): Promise<void> {
 		await this.storage.setItem(
-			PREFIX + record.kind + "/" + record.key,
+			`${PREFIX + record.kind}/${record.key}`,
 			JSON.stringify(record),
 		);
 	}
@@ -42,7 +42,7 @@ export class Records {
 		const keys = (this.storage as { keys?: () => string[] }).keys?.() ?? [];
 		const out: OperationRecord<T>[] = [];
 		for (const k of keys) {
-			if (!k.startsWith(PREFIX + kind + "/")) continue;
+			if (!k.startsWith(`${PREFIX + kind}/`)) continue;
 			const raw = await this.storage.getItem(k);
 			if (raw) out.push(JSON.parse(raw) as OperationRecord<T>);
 		}
@@ -87,7 +87,7 @@ export class Records {
 		} catch (err) {
 			await this.put({
 				...record,
-				error: err instanceof Error ? err.message : String(err),
+				error: errorMessage(err),
 			});
 			throw err;
 		}

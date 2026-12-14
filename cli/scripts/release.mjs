@@ -25,17 +25,12 @@ const head = git("rev-parse", "HEAD");
 if (!git("branch", "--remotes", "--contains", head))
 	throw new Error(`push ${head} first: the ${tag} tag points at it`);
 const pinned = readFileSync(join(repoRoot, "scripts/setup.sh"), "utf8").match(
-	/^PUBLIC_COMMIT=(\w+)/m,
+	/^WALLET_COMMIT=(\w+)/m,
 )?.[1];
-const built = git(
-	"-C",
-	join(repoRoot, ".public/zkmoney-public"),
-	"rev-parse",
-	"HEAD",
-);
+const built = git("-C", join(repoRoot, ".public/zkmoney"), "rev-parse", "HEAD");
 if (built !== pinned)
 	throw new Error(
-		`.public/ holds zkmoney-public ${built}, not ${pinned}: run scripts/setup.sh`,
+		`.public/ holds zkmoney ${built}, not ${pinned}: run scripts/setup.sh`,
 	);
 
 execFileSync("node", [join(pkgDir, "scripts/bundle.mjs"), outRoot], {
@@ -62,7 +57,7 @@ execFileSync(
 		"--title",
 		`zkmoney CLI ${version}`,
 		"--notes",
-		`Install on macOS or Linux, x64 or arm64 (needs Node.js 22 or later and a signed-in gh):\n\n    gh release download -R ${REPO} -p install.sh -O - | sh\n\nBuilt from ${head} over zkmoney-public ${built}.`,
+		`Install on macOS or Linux, x64 or arm64 (needs Node.js 22 or later and a signed-in gh):\n\n    gh release download -R ${REPO} -p install.sh -O - | sh\n\nBuilt from ${head} over zkmoney ${built}.`,
 	],
 	{ stdio: "inherit" },
 );

@@ -3,12 +3,13 @@
  * SIPA on this network accepts, the request window a depositor should stay inside, one phase word per
  * record. Pure, so every deposits command prints the same words for the same state.
  */
-import { formatUnits, parseUnits, type Address } from "viem";
+
+import { DEFAULT_DECIMALS, Network } from "@obsidion/core/constants";
 import {
 	MAINNET_USDC,
 	MAINNET_USDT,
 } from "@obsidion/l1-contracts/deposit_tokens.js";
-import { DEFAULT_DECIMALS, Network } from "@obsidion/core/constants";
+import { type Address, formatUnits, parseUnits } from "viem";
 import {
 	isUnfundedSipaDeposit,
 	type SipaDeposit,
@@ -114,6 +115,8 @@ export function depositPhaseLabel(
 			return isUnfundedSipaDeposit(record) ? "awaiting" : "funded";
 	}
 }
+
+export const bigMax = (a: bigint, b: bigint): bigint => (a > b ? a : b);
 
 /** Multiplies a balance of `sent` into the fee token's base units, as the sweep's window check does. */
 export function feeScale(

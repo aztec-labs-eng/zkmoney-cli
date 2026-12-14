@@ -1,26 +1,29 @@
 import { Command } from "commander";
-import { setLoggingEnabled } from "../logging.ts";
 import type { Address, Hex } from "viem";
 import {
 	composeWireNameHash,
 	isTerminalRegistrationPhase,
 	normalizeTag,
-	resumeOxideRegistration,
 	type PendingRegistrationRecord,
 	type RegistrationBroadcastPayload,
+	resumeOxideRegistration,
 } from "../frontCore.ts";
-import { amount, fail, print, note, shorten, time } from "../output.ts";
-import { boot, storagePath, type Runtime } from "../runtime/boot.ts";
+import { setLoggingEnabled } from "../logging.ts";
+import { amount, fail, note, print, shorten, time } from "../output.ts";
+import { type Runtime, storagePath } from "../runtime/boot.ts";
 import { Records } from "../runtime/records.ts";
 import {
-	L1_PRIVATE_KEY_ENV,
 	broadcastOwed,
 	fundRegistration,
+	L1_PRIVATE_KEY_ENV,
 	latestRegistration,
 	loadRegistrationTerms,
 	observeDeposits,
 	predictedL1Account,
 	quoteForRecord,
+	type RegistrationContext,
+	type RegistrationKeys,
+	type RegistrationPublisher,
 	readRegistrationProgress,
 	registrationContext,
 	registrationKeysOf,
@@ -28,9 +31,8 @@ import {
 	rememberRegistered,
 	resumeDeps,
 	startRegistration,
+	type WaitOutcome,
 	waitForRegistration,
-	type RegistrationContext,
-	type RegistrationKeys,
 } from "../runtime/registration.ts";
 import {
 	fundedInFeeUnits,
@@ -38,13 +40,7 @@ import {
 	renderDeposit,
 	renderStatus,
 } from "../runtime/registrationQuote.ts";
-
-type Globals = {
-	home?: string;
-	profile?: string;
-	nodeUrl?: string;
-	l1Rpc?: string;
-};
+import { withRuntime } from "./shared.ts";
 
 interface RegisterOpts {
 	fund?: boolean;
@@ -58,6 +54,7 @@ interface RegisterOpts {
 interface RegisterResult {
 	tag: string;
 	account: string;
+	/** Empty when the name was already this account's and no deposit address was needed. */
 	sipaAddress: string;
 }
 
@@ -68,6 +65,10 @@ const STAGE_LABELS = {
 	derive: "deriving the deposit address",
 	broadcast: "publishing the address to relayers (this proves a transaction)",
 } as const;
+
+/** A deadline the claim server gave in seconds, as the renderers take it. */
+const inMs = (seconds: number | undefined): number | undefined =>
+	seconds === undefined ? undefined : seconds * 1000;
 
 type Ensured =
 	| { kind: "registered"; account: string }
@@ -81,10 +82,37 @@ type Ensured =
 	  };
 
 /**
- * The record for `tag`: resumed when one is live, else started. A live record for another tag is
- * replaced only while nothing reached its address and its broadcast never spent the account's
- * one-shot rail; past either, a new address could not register without a manual sweep.
+ * A live record for another tag is replaced only while nothing reached its address and its
+ * broadcast never spent the account's one-shot rail; past either, a new address could not register
+ * without a manual sweep.
  */
+async function requireReplaceable(
+	rt: Runtime,
+	ctx: RegistrationContext,
+	live: PendingRegistrationRecord,
+): Promise<void> {
+	const held = await readRegistrationProgress(rt, ctx, live);
+	if (live.fundedAt !== undefined || held.balances.some((b) => b.balance > 0n))
+		fail(
+			`@${live.tag} is still registering and its deposit address holds funds`,
+			"wait for it with `zkmoney register status`, or finish it in the web wallet first",
+		);
+	if (live.broadcast || live.replaced?.broadcastSpent)
+		fail(
+			`@${live.tag} is still registering and the account's one-shot broadcast already went to its address`,
+			`fund that address instead: zkmoney register ${live.tag}`,
+		);
+}
+
+function takenLine(tag: string, reason: string): string {
+	if (reason === "blocked")
+		return `@${tag} is blocked and cannot be registered`;
+	if (reason === "reserved")
+		return `@${tag} is reserved by someone else's live claim`;
+	return `@${tag} is already registered to another account`;
+}
+
+/** The record for `tag`: resumed when one is live, else started. */
 async function ensureRegistration(
 	rt: Runtime,
 	ctx: RegistrationContext,
@@ -97,30 +125,13 @@ async function ensureRegistration(
 	const prior = await ctx.pending.get(account);
 	const live =
 		prior && !isTerminalRegistrationPhase(prior.phase) ? prior : undefined;
-	if (live && live.nameHash.toLowerCase() === nameHash.toLowerCase()) {
+	if (live?.nameHash.toLowerCase() === nameHash.toLowerCase())
 		return { kind: "pending", record: live, resumed: true, replayed: false };
-	}
-	let replaced: PendingRegistrationRecord | undefined;
 	if (live) {
-		const held = await readRegistrationProgress(rt, ctx, live);
-		if (
-			live.fundedAt !== undefined ||
-			held.balances.some((b) => b.balance > 0n)
-		)
-			fail(
-				`@${live.tag} is still registering and its deposit address holds funds`,
-				"wait for it with `zkmoney register status`, or finish it in the web wallet first",
-			);
-		if (live.broadcast || live.replaced?.broadcastSpent)
-			fail(
-				`@${live.tag} is still registering and the account's one-shot broadcast already went to its address`,
-				`fund that address instead: zkmoney register ${live.tag}`,
-			);
+		await requireReplaceable(rt, ctx, live);
 		note(`replacing the unfunded registration of @${live.tag}`);
-		replaced = live;
 	}
 	let payload: RegistrationBroadcastPayload | undefined;
-	let registered: string | undefined;
 	const { result, replayed } = await new Records(
 		rt.storage,
 	).once<RegisterResult>(
@@ -129,40 +140,29 @@ async function ensureRegistration(
 		{ tag, l2Address: keys.account.getAddress().toString() },
 		async () => {
 			const { result } = await startRegistration(rt, ctx, keys, tag, {
-				replaced,
+				replaced: live,
 				onStage: (s) => stage(STAGE_LABELS[s]),
 			});
-			switch (result.status) {
-				case "taken":
-					fail(
-						result.reason === "blocked"
-							? `@${tag} is blocked and cannot be registered`
-							: result.reason === "reserved"
-								? `@${tag} is reserved by someone else's live claim`
-								: `@${tag} is already registered to another account`,
-						"pick another tag",
-					);
-				case "already_registered":
-					fail(
-						result.name
-							? `this account already holds ${result.name}`
-							: "this account already holds a name this wallet cannot map",
-						"run `zkmoney account sync`",
-					);
-				case "registered":
-					registered = result.oxideAccount;
-					return { tag, account: result.oxideAccount, sipaAddress: "" };
-				case "awaiting_deposit":
-					if (result.broadcastOwed) payload = result.payload;
-					return {
-						tag,
-						account: result.oxideAccount,
-						sipaAddress: result.sipaAddress,
-					};
-			}
+			if (result.status === "taken")
+				fail(takenLine(tag, result.reason), "pick another tag");
+			if (result.status === "already_registered")
+				fail(
+					result.name
+						? `this account already holds ${result.name}`
+						: "this account already holds a name this wallet cannot map",
+					"run `zkmoney account sync`",
+				);
+			if (result.status === "registered")
+				return { tag, account: result.oxideAccount, sipaAddress: "" };
+			if (result.broadcastOwed) payload = result.payload;
+			return {
+				tag,
+				account: result.oxideAccount,
+				sipaAddress: result.sipaAddress,
+			};
 		},
 	);
-	if (registered || !result.sipaAddress)
+	if (!result.sipaAddress)
 		return { kind: "registered", account: result.account };
 	const record = await ctx.pending.get(result.account);
 	if (!record)
@@ -190,13 +190,8 @@ async function printDeposit(
 			feeToken: ctx.feeToken,
 			fundingTokens: ctx.fundingTokens,
 			quote: quoteForRecord(ctx, record, terms),
-			holdDeadline:
-				terms?.holdDeadline !== undefined
-					? terms.holdDeadline * 1000
-					: undefined,
-			claimDeadline: terms?.claimDeadline
-				? terms.claimDeadline * 1000
-				: undefined,
+			holdDeadline: inMs(terms?.holdDeadline),
+			claimDeadline: inMs(terms?.claimDeadline || undefined),
 			broadcast: record.broadcast,
 			full,
 		}),
@@ -221,10 +216,7 @@ async function printStatus(
 			floor: progress.floor,
 			swept: progress.swept,
 			broadcast: record.broadcast,
-			holdDeadline:
-				progress.terms?.holdDeadline !== undefined
-					? progress.terms.holdDeadline * 1000
-					: undefined,
+			holdDeadline: inMs(progress.terms?.holdDeadline),
 			registered: progress.registered,
 			full,
 		}),
@@ -273,6 +265,163 @@ async function fund(
 	print(`${time(Date.now())}  mined in block ${receipt.blockNumber}`);
 }
 
+/** One attempt at the broadcast the record still owes, then the record as that left it. */
+async function publishOwed(
+	ctx: RegistrationContext,
+	record: PendingRegistrationRecord,
+	publish: RegistrationPublisher,
+): Promise<PendingRegistrationRecord> {
+	if (broadcastOwed(record)) {
+		stage(STAGE_LABELS.broadcast);
+		stage(
+			(await publish(record))
+				? "relayers notified"
+				: "not published yet; the address stays valid and --wait keeps trying",
+		);
+	}
+	return (await ctx.pending.get(record.account)) ?? record;
+}
+
+/** Why a wait ended without the name, and what to do next. */
+function waitFailure(
+	outcome: Exclude<WaitOutcome, "confirmed">,
+	tag: string,
+	timeout: string,
+): [message: string, hint: string] {
+	switch (outcome) {
+		case "taken":
+			return [
+				`@${tag} went to another account before the deposit was swept`,
+				"pick another tag",
+			];
+		case "failed":
+			return [
+				"the registration cannot go on from this record",
+				`run \`zkmoney register status\`, then \`zkmoney register ${tag}\` again`,
+			];
+		case "needs_recovery":
+			return [
+				"the account holds a name this wallet cannot map",
+				"run `zkmoney account sync`",
+			];
+		case "timeout":
+			return [
+				`nothing registered within ${timeout} minutes`,
+				"the address stays valid; `zkmoney register status` shows progress",
+			];
+	}
+}
+
+async function waitForName(
+	rt: Runtime,
+	ctx: RegistrationContext,
+	record: PendingRegistrationRecord,
+	publish: RegistrationPublisher,
+	opts: RegisterOpts,
+): Promise<void> {
+	print(
+		`\n${time(Date.now())}  waiting for the deposit and the sweep, Ctrl-C to stop`,
+	);
+	const outcome = await waitForRegistration(rt, ctx, record, {
+		timeoutMs: Math.max(1, Number(opts.timeout) || 60) * 60_000,
+		intervalMs: 10_000,
+		onLine: (line) => print(`${time(Date.now())}  ${line}`),
+		publish,
+	});
+	if (outcome !== "confirmed")
+		fail(...waitFailure(outcome, record.tag, opts.timeout));
+	const final = (await ctx.pending.get(record.account)) ?? record;
+	await rememberRegistered(rt, ctx, final);
+	print(
+		`${time(Date.now())}  @${record.tag} is registered to ${shorten(final.account, opts.full)}`,
+	);
+}
+
+async function register(
+	rawTag: string,
+	opts: RegisterOpts,
+	cmd: Command,
+): Promise<void> {
+	setLoggingEnabled(Boolean(process.env.ZKMONEY_DEBUG));
+	const tag = normalizeTag(rawTag);
+	if (!tag)
+		fail(
+			`"${rawTag}" is not a tag the wallet can register`,
+			"letters, digits and hyphens, with no hyphen at either end",
+		);
+	await withRuntime(cmd, async (rt) => {
+		const keys = await registrationKeysOf(rt);
+		const ctx = await registrationContext(rt);
+		const ensured = await ensureRegistration(
+			rt,
+			ctx,
+			keys,
+			tag,
+			opts.idempotencyKey,
+		);
+		if (ensured.kind === "registered") {
+			await rememberRegistered(rt, ctx, {
+				account: ensured.account,
+				tag,
+				l2Address: keys.account.getAddress().toString() as Hex,
+			});
+			print(
+				`@${tag} is already registered to ${shorten(ensured.account, opts.full)}.`,
+			);
+			return;
+		}
+		if (isTerminalRegistrationPhase(ensured.record.phase)) {
+			if (ensured.record.phase === "confirmed")
+				await rememberRegistered(rt, ctx, ensured.record);
+			await printStatus(rt, ctx, ensured.record, opts.full);
+			return;
+		}
+		if (ensured.resumed) note(`@${tag} is already registering; resuming it`);
+		if (ensured.replayed)
+			note(
+				`idempotency key "${opts.idempotencyKey}" was used before; this is that registration`,
+			);
+		await printDeposit(rt, ctx, ensured.record, opts.full);
+		const publish = registrationPublisher(rt, ctx, keys, ensured.payload);
+		const record = await publishOwed(ctx, ensured.record, publish);
+		if (opts.fund) await fund(rt, ctx, record, opts.full);
+		if (opts.wait) await waitForName(rt, ctx, record, publish, opts);
+	});
+}
+
+/**
+ * The record after one look at the chain. It observes only: the registry read closes a swept
+ * record, and nothing is signed.
+ */
+async function observed(
+	rt: Runtime,
+	ctx: RegistrationContext,
+	record: PendingRegistrationRecord,
+): Promise<PendingRegistrationRecord> {
+	await observeDeposits(rt);
+	const { outcome } = await resumeOxideRegistration(await resumeDeps(rt, ctx), {
+		expectedRecord: { account: record.account, nameHash: record.nameHash },
+	});
+	const current = (await ctx.pending.get(record.account)) ?? record;
+	if (outcome === "confirmed") await rememberRegistered(rt, ctx, current);
+	return current;
+}
+
+async function status(opts: { full?: boolean }, cmd: Command): Promise<void> {
+	setLoggingEnabled(Boolean(process.env.ZKMONEY_DEBUG));
+	await withRuntime(cmd, async (rt) => {
+		const ctx = await registrationContext(rt);
+		const latest = await latestRegistration(ctx);
+		if (!latest) return print("No registration in progress.");
+		const record = isTerminalRegistrationPhase(latest.phase)
+			? latest
+			: await observed(rt, ctx, latest);
+		await printStatus(rt, ctx, record, opts.full);
+		if (!isTerminalRegistrationPhase(record.phase))
+			print(`\n\`zkmoney register ${record.tag} --wait\` waits for it.`);
+	});
+}
+
 export function registerCommand(): Command {
 	const cmd = new Command("register")
 		.description(
@@ -294,108 +443,7 @@ export function registerCommand(): Command {
 			"60",
 		)
 		.option("--full", "print full addresses")
-		.action(async (rawTag: string, opts: RegisterOpts, cmd: Command) => {
-			setLoggingEnabled(Boolean(process.env.ZKMONEY_DEBUG));
-			const tag = normalizeTag(rawTag);
-			if (!tag)
-				fail(
-					`"${rawTag}" is not a tag the wallet can register`,
-					"letters, digits and hyphens, with no hyphen at either end",
-				);
-			const rt = await boot(cmd.optsWithGlobals<Globals>());
-			try {
-				const keys = await registrationKeysOf(rt);
-				const ctx = await registrationContext(rt);
-				const ensured = await ensureRegistration(
-					rt,
-					ctx,
-					keys,
-					tag,
-					opts.idempotencyKey,
-				);
-				if (ensured.kind === "registered") {
-					await rememberRegistered(rt, ctx, {
-						account: ensured.account,
-						tag,
-						l2Address: keys.account.getAddress().toString() as Hex,
-					});
-					print(
-						`@${tag} is already registered to ${shorten(ensured.account, opts.full)}.`,
-					);
-					return;
-				}
-				let { record } = ensured;
-				if (isTerminalRegistrationPhase(record.phase)) {
-					if (record.phase === "confirmed")
-						await rememberRegistered(rt, ctx, record);
-					await printStatus(rt, ctx, record, opts.full);
-					return;
-				}
-				if (ensured.resumed)
-					note(`@${tag} is already registering; resuming it`);
-				if (ensured.replayed)
-					note(
-						`idempotency key "${opts.idempotencyKey}" was used before; this is that registration`,
-					);
-				await printDeposit(rt, ctx, record, opts.full);
-
-				const publish = registrationPublisher(rt, ctx, keys, ensured.payload);
-				if (broadcastOwed(record)) {
-					stage(STAGE_LABELS.broadcast);
-					stage(
-						(await publish(record))
-							? "relayers notified"
-							: "not published yet; the address stays valid and --wait keeps trying",
-					);
-				}
-				record = (await ctx.pending.get(record.account)) ?? record;
-
-				if (opts.fund) await fund(rt, ctx, record, opts.full);
-
-				if (!opts.wait) return;
-				const timeoutMs = Math.max(1, Number(opts.timeout) || 60) * 60_000;
-				print(
-					`\n${time(Date.now())}  waiting for the deposit and the sweep, Ctrl-C to stop`,
-				);
-				const outcome = await waitForRegistration(rt, ctx, record, {
-					timeoutMs,
-					intervalMs: 10_000,
-					onLine: (line) => print(`${time(Date.now())}  ${line}`),
-					publish,
-				});
-				const final = (await ctx.pending.get(record.account)) ?? record;
-				switch (outcome) {
-					case "confirmed":
-						await rememberRegistered(rt, ctx, final);
-						print(
-							`${time(Date.now())}  @${tag} is registered to ${shorten(final.account, opts.full)}`,
-						);
-						return;
-					case "taken":
-						fail(
-							`@${tag} went to another account before the deposit was swept`,
-							"pick another tag",
-						);
-					case "failed":
-						fail(
-							"the registration cannot go on from this record",
-							`run \`zkmoney register status\`, then \`zkmoney register ${tag}\` again`,
-						);
-					case "needs_recovery":
-						fail(
-							"the account holds a name this wallet cannot map",
-							"run `zkmoney account sync`",
-						);
-					case "timeout":
-						fail(
-							`nothing registered within ${opts.timeout} minutes`,
-							"the address stays valid; `zkmoney register status` shows progress",
-						);
-				}
-			} finally {
-				await rt.close();
-			}
-		});
+		.action(register);
 
 	cmd
 		.command("status")
@@ -403,39 +451,7 @@ export function registerCommand(): Command {
 			"the pending registration: phase, deposit address, what arrived, registry state",
 		)
 		.option("--full", "print full addresses")
-		.action(async (opts: { full?: boolean }, cmd: Command) => {
-			setLoggingEnabled(Boolean(process.env.ZKMONEY_DEBUG));
-			const rt = await boot(cmd.optsWithGlobals<Globals>());
-			try {
-				const ctx = await registrationContext(rt);
-				let record = await latestRegistration(ctx);
-				if (!record) {
-					print("No registration in progress.");
-					return;
-				}
-				if (!isTerminalRegistrationPhase(record.phase)) {
-					// Observes only: the registry read closes a swept record; nothing is signed here.
-					await observeDeposits(rt);
-					const { outcome } = await resumeOxideRegistration(
-						await resumeDeps(rt, ctx),
-						{
-							expectedRecord: {
-								account: record.account,
-								nameHash: record.nameHash,
-							},
-						},
-					);
-					record = (await ctx.pending.get(record.account)) ?? record;
-					if (outcome === "confirmed")
-						await rememberRegistered(rt, ctx, record);
-				}
-				await printStatus(rt, ctx, record, opts.full);
-				if (!isTerminalRegistrationPhase(record.phase))
-					print(`\n\`zkmoney register ${record.tag} --wait\` waits for it.`);
-			} finally {
-				await rt.close();
-			}
-		});
+		.action(status);
 
 	return cmd;
 }

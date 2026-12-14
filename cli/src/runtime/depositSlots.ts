@@ -101,8 +101,9 @@ export class DepositSlots {
 				day?: number;
 				next?: number;
 			} | null;
-			if (stored?.day === day && Number.isInteger(stored.next))
-				slot = Math.max(slot, stored.next!);
+			const next = stored?.day === day ? stored.next : undefined;
+			if (typeof next === "number" && Number.isInteger(next))
+				slot = Math.max(slot, next);
 		} catch {
 			// A corrupt counter still leaves the chain's floor.
 		}

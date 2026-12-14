@@ -4,7 +4,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { escrowERC20RecoveryDigest } from "@obsidion/l1-contracts/escrow.js";
-import { createWalletClient, http, type Address, type Hex } from "viem";
+import { type Address, createWalletClient, type Hex, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
 	createOxideL1Reader,

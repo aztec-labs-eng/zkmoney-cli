@@ -2,19 +2,20 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TxExecutionResult, TxStatus } from "@aztec-labs/stdlib/tx";
-import type { Contact } from "../src/frontCore.ts";
 import { afterEach, describe, expect, it } from "vitest";
+import type { Contact } from "../src/frontCore.ts";
 import { CliError } from "../src/output.ts";
 import { Records } from "../src/runtime/records.ts";
 import {
-	PAYMENT_KIND,
 	assertSendAsset,
 	matchContact,
+	namedRecipient,
+	PAYMENT_KIND,
+	type PaymentRecord,
 	parseSendAmount,
 	paymentStatus,
 	receiptOutcome,
 	refuseInterrupted,
-	type PaymentRecord,
 } from "../src/runtime/send.ts";
 import { FileStorageAdapter } from "../src/storage.ts";
 
@@ -71,14 +72,14 @@ describe("matchContact", () => {
 	const book: Contact[] = [
 		{
 			name: "Alice",
-			address: "0x" + "1".repeat(64),
+			address: `0x${"1".repeat(64)}`,
 			tag: "alice",
 			addressKind: "aztec-l2",
 		},
-		{ name: "Bob", address: "0x" + "2".repeat(64) },
+		{ name: "Bob", address: `0x${"2".repeat(64)}` },
 		{
 			name: "Carol",
-			address: "0x" + "3".repeat(40),
+			address: `0x${"3".repeat(40)}`,
 			addressKind: "ethereum-l1",
 			l1Wallet: { provider: "manual", provenance: "saved-recipient" },
 		},
@@ -93,6 +94,22 @@ describe("matchContact", () => {
 	it("ignores Ethereum contacts and strangers", () => {
 		expect(matchContact(book, "carol")).toBeUndefined();
 		expect(matchContact(book, "dave")).toBeUndefined();
+	});
+
+	it("pays a contact saved without a tag at its address, though its name reads as a tag", () => {
+		expect(namedRecipient(book, "bob")).toEqual({
+			recipient: { l2Address: book[1]?.address, label: "Bob", contact: "Bob" },
+		});
+	});
+
+	it("resolves a saved tag, a bare tag and an @name on the registry", () => {
+		expect(namedRecipient(book, "Alice")).toEqual({
+			tag: "alice",
+			contact: book[0],
+		});
+		expect(namedRecipient(book, "dave")).toEqual({ tag: "dave" });
+		expect(namedRecipient(book, "@bob")).toEqual({ tag: "bob" });
+		expect(() => namedRecipient(book, "not a tag!")).toThrow(CliError);
 	});
 });
 
@@ -118,13 +135,13 @@ describe("receiptOutcome", () => {
 describe("paymentStatus", () => {
 	const base: Omit<PaymentRecord, "outcome" | "txHash"> = {
 		operationId: "send_1",
-		to: "0x" + "1".repeat(64),
+		to: `0x${"1".repeat(64)}`,
 		label: "@alice",
 		amountAtomic: "1",
 		symbol: "DAI",
 		decimals: 18,
 	};
-	const hash = "0x" + "0a".repeat(32);
+	const hash = `0x${"0a".repeat(32)}`;
 
 	it("asks the node when the payment has a hash", async () => {
 		const node = { getTxReceipt: async () => ({ status: TxStatus.PENDING }) };

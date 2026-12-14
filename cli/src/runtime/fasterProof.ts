@@ -4,7 +4,7 @@
  */
 import { quoteWithdrawalProverTip } from "@obsidion/sdk";
 import type { Address } from "viem";
-import { WithdrawalSpeedupEstimator, type BurnLanding } from "../frontCore.ts";
+import { type BurnLanding, WithdrawalSpeedupEstimator } from "../frontCore.ts";
 import type { Runtime } from "./boot.ts";
 
 /** A CLI burn proves natively and is mined within a minute or two; its checkpoint reaches L1 one slot later. */

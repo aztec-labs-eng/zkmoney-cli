@@ -5,7 +5,7 @@
 
 zk.money from the terminal: register a tag, receive deposits from Ethereum, pay tags, withdraw to Ethereum or bridge to other chains, make and claim paylinks, and watch the balance. It runs against Ethereum and Aztec mainnet by default and prints plain text, for people at a shell and for agents that run one.
 
-This repository holds the CLI's source and its releases. The source builds against [zkmoney-public](https://github.com/aztec-labs-eng/zkmoney-public), the public source of the zk.money wallet, at a pinned commit.
+This repository holds the CLI's source and its releases. The source builds against [zkmoney](https://github.com/aztec-labs-eng/zkmoney), the zk.money wallet's repository, at a pinned commit.
 
 ## Install
 
@@ -29,18 +29,20 @@ The full command reference, written for agents as much as for people, is [SKILL.
 
 ## Build from source
 
-Needs pnpm 9, Node.js 24.15 or later, and the tools zkmoney-public lists for its contract build: the Aztec 6.0.0 toolchain (`aztec`, `aztec-nargo`), Foundry, and Yarn through corepack.
+Needs pnpm 9, Node.js 24.15 or later, and the tools zkmoney's contract build uses: the Aztec 6.0.0 toolchain (`aztec`, `aztec-nargo`), Foundry, and Yarn through corepack.
 
 ```sh
 git clone https://github.com/aztec-labs-eng/zkmoney-cli && cd zkmoney-cli
-scripts/setup.sh            # zkmoney-public at the pinned commit in .public/, contracts compiled, packages built
+scripts/setup.sh            # zkmoney at the pinned commit in .public/, contracts compiled, packages built
 cd cli
-pnpm test && pnpm typecheck
+pnpm lint && pnpm typecheck && pnpm test
 ./bin/zkmoney.mjs --help    # runs from source
 pnpm bundle                 # release/: a tar.gz per platform, a zip for all of them, SHA256SUMS
 ```
 
-`scripts/setup.sh` joins `cli/` to zkmoney-public's pnpm workspace, so the CLI compiles against the same packages the web wallet ships. To move to a newer zkmoney-public, change `PUBLIC_COMMIT` there and run it again.
+`scripts/setup.sh` joins `cli/` to zkmoney's pnpm workspace, so the CLI compiles against the same packages the web wallet ships. To move to a newer wallet release, change `WALLET_COMMIT` there and run it again. `ZKMONEY_WALLET_DIR=<checkout> scripts/setup.sh` joins a local wallet checkout instead.
+
+`pnpm lint` is Biome, formatter and linter both; `pnpm exec biome check --write` applies its fixes.
 
 ## Releasing
 

@@ -7,111 +7,115 @@
 import { EthAddress } from "@aztec-labs/aztec.js/addresses";
 import { Fr } from "@aztec-labs/aztec.js/fields";
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address";
+import { quoteL1Operation } from "@obsidion/app-client/l1_operation_quote.js";
+import { RoutedPriceOracle } from "@obsidion/app-client/price_oracle/routed_price_oracle.js";
+import {
+	type AcrossFees,
+	fetchAcrossDepositStatus,
+	fetchAcrossFees,
+} from "@obsidion/app-client/withdraw_escrows/across_api.js";
+import {
+	ACROSS_EVM_DESTINATIONS,
+	type AcrossBridgeQuoteArgs,
+	type AcrossBridgeRoute,
+	acrossEvmDestination,
+	buildAcrossBridgeOnWithdraw,
+	quoteAcrossBridge,
+} from "@obsidion/app-client/withdraw_escrows/across_bridge.js";
+import {
+	type CctpFee,
+	fetchCctpFees,
+	fetchCctpMessages,
+} from "@obsidion/app-client/withdraw_escrows/cctp_api.js";
+import {
+	buildCctpBridgeOnWithdraw,
+	CCTP_FORWARDING_EVM_DOMAINS,
+	type CctpBridgeDestination,
+	cctpEvmDestination,
+	hyperCoreDestination,
+	quoteCctpBridge,
+} from "@obsidion/app-client/withdraw_escrows/cctp_bridge.js";
+import {
+	checkedEscrowFunding,
+	type EscrowFundingArgs,
+	swappedAtFloor,
+	swappedAtPeg,
+} from "@obsidion/app-client/withdraw_escrows/escrow_withdrawal.js";
 import {
 	DEFAULT_DECIMALS,
 	L1_OPERATION_TIP_MARGIN_BPS,
 	WITHDRAW_RELAYER_TIP,
 } from "@obsidion/core/constants";
+import { requireNonZeroL1Address } from "@obsidion/core/oxide";
 import {
-	requireNonZeroL1Address,
-	selectDeployment,
-} from "@obsidion/core/oxide";
+	ACROSS_INPUT_TOKEN_DECIMALS,
+	type AcrossBridgeEscrowArgs,
+	AcrossBridgeEscrowFactoryAbi,
+	encodeAcrossBridgeEscrowDeploy,
+	predictAcrossBridgeEscrowAddress,
+	predictAcrossBridgeEscrowAddressLocally,
+} from "@obsidion/l1-contracts/across_bridge_on_withdraw.js";
+import {
+	CCTPBridgeEscrowFactoryAbi,
+	type CctpBridgeEscrowArgs,
+	CctpFinality,
+	encodeCctpBridgeEscrowDeploy,
+	predictCctpBridgeEscrowAddress,
+	predictCctpBridgeEscrowAddressLocally,
+} from "@obsidion/l1-contracts/cctp_bridge_on_withdraw.js";
+import { THREE_POOL_SWAP_MAX_SLIPPAGE_BPS } from "@obsidion/l1-contracts/deposit_tokens.js";
+import {
+	encodeEscrowRecoverERC20,
+	findEscrowExecutionTx,
+} from "@obsidion/l1-contracts/escrow.js";
+import { deriveRecoveryCommitment } from "@obsidion/l1-contracts/sipa_recovery_commitment.js";
 import {
 	BroadcasterContract,
 	findBalanceOfSlot,
 	mappingSlot,
 	nextOperationId,
-	readExecutorSubsidy,
+	type WithdrawalOptions,
 } from "@obsidion/sdk";
-import { RoutedPriceOracle } from "@obsidion/app-client/price_oracle/routed_price_oracle.js";
 import {
-	encodeEscrowRecoverERC20,
-	findEscrowExecutionTx,
-} from "@obsidion/l1-contracts/escrow.js";
-import {
-	ACROSS_INPUT_TOKEN_DECIMALS,
-	AcrossBridgeEscrowFactoryAbi,
-	encodeAcrossBridgeEscrowDeploy,
-	predictAcrossBridgeEscrowAddress,
-	predictAcrossBridgeEscrowAddressLocally,
-	type AcrossBridgeEscrowArgs,
-} from "@obsidion/l1-contracts/across_bridge_on_withdraw.js";
-import {
-	CCTPBridgeEscrowFactoryAbi,
-	CctpFinality,
-	encodeCctpBridgeEscrowDeploy,
-	predictCctpBridgeEscrowAddress,
-	predictCctpBridgeEscrowAddressLocally,
-	type CctpBridgeEscrowArgs,
-} from "@obsidion/l1-contracts/cctp_bridge_on_withdraw.js";
-import { THREE_POOL_SWAP_MAX_SLIPPAGE_BPS } from "@obsidion/l1-contracts/deposit_tokens.js";
-import { quoteL1Operation } from "@obsidion/app-client/l1_operation_quote.js";
-import {
-	fetchAcrossDepositStatus,
-	fetchAcrossFees,
-	type AcrossFees,
-} from "@obsidion/app-client/withdraw_escrows/across_api.js";
-import {
-	ACROSS_EVM_DESTINATIONS,
-	acrossEvmDestination,
-	buildAcrossBridgeOnWithdraw,
-	quoteAcrossBridge,
-	type AcrossBridgeQuoteArgs,
-	type AcrossBridgeRoute,
-} from "@obsidion/app-client/withdraw_escrows/across_bridge.js";
-import {
-	fetchCctpFees,
-	fetchCctpMessages,
-	type CctpFee,
-} from "@obsidion/app-client/withdraw_escrows/cctp_api.js";
-import {
-	CCTP_FORWARDING_EVM_DOMAINS,
-	buildCctpBridgeOnWithdraw,
-	cctpEvmDestination,
-	hyperCoreDestination,
-	quoteCctpBridge,
-	type CctpBridgeDestination,
-} from "@obsidion/app-client/withdraw_escrows/cctp_bridge.js";
-import {
-	checkedEscrowFunding,
-	swappedAtFloor,
-	swappedAtPeg,
-	type EscrowFundingArgs,
-} from "@obsidion/app-client/withdraw_escrows/escrow_withdrawal.js";
-import { deriveRecoveryCommitment } from "@obsidion/l1-contracts/sipa_recovery_commitment.js";
-import {
+	type Address,
 	encodeFunctionData,
 	erc20Abi,
 	formatUnits,
 	getAddress,
+	type Hex,
 	isAddress,
 	keccak256,
 	multicall3Abi,
 	numberToHex,
 	slice,
-	type Address,
-	type Hex,
 } from "viem";
 import {
 	deriveSwapEscrowRecoverySalt,
-	withdrawalAmounts,
 	type WithdrawalRecord,
+	withdrawalAmounts,
 } from "../frontCore.ts";
 import {
 	CliError,
-	amount as formatAmount,
+	errorMessage,
 	fail,
+	amount as formatAmount,
 	note,
 	shorten,
 	when,
 } from "../output.ts";
 import type { ReadOnlyRuntime, Runtime } from "./boot.ts";
 import { l1Sender, recoverEscrowTokens, recoveryAccountOf } from "./escrow.ts";
-import { minutes, quoteFasterProof, type FasterProof } from "./fasterProof.ts";
-import { Records, type OperationRecord } from "./records.ts";
-import { stores } from "./stores.ts";
-import { parseSendAmount, refuseInterrupted, sponsorOrFail } from "./send.ts";
+import { type FasterProof, minutes, quoteFasterProof } from "./fasterProof.ts";
+import { type OperationRecord, Records } from "./records.ts";
+import {
+	type ParsedAmount,
+	parseSendAmount,
+	refuseInterrupted,
+	requireBalance,
+	sponsorOrFail,
+} from "./send.ts";
 import { noteSubscribed } from "./sponsor.ts";
+import { stores } from "./stores.ts";
 import {
 	currentDeployment,
 	follow,
@@ -119,12 +123,12 @@ import {
 	phaseLabel,
 	resolveWithdrawRecipient,
 	runBurn,
-	screenerFor,
+	screenRecipient,
 	tuplePortal,
-	withdrawalExecutor,
+	type WithdrawRecipient,
+	type WithdrawStage,
 	withdrawalFee,
 	withdrawalTracker,
-	type WithdrawStage,
 } from "./withdraw.ts";
 
 export const BRIDGE_KIND = "bridge";
@@ -213,7 +217,7 @@ export function routesTo(
 	chain: string,
 	asset?: BridgeAsset,
 	bridge?: Bridge,
-): BridgeRoute[] {
+): [BridgeRoute, ...BridgeRoute[]] {
 	const reaching = bridgeRoutes().filter(
 		(route) => route.chain === chain && (!bridge || route.bridge === bridge),
 	);
@@ -227,13 +231,13 @@ export function routesTo(
 	const wanted =
 		asset ??
 		(reaching.some((route) => route.asset === "USDC") ? "USDC" : "USDT");
-	const routes = reaching.filter((route) => route.asset === wanted);
-	if (!routes.length)
+	const [first, ...rest] = reaching.filter((route) => route.asset === wanted);
+	if (!first)
 		fail(
 			`no bridge${bridge ? ` through ${BRIDGE_NAMES[bridge]}` : ""} delivers ${wanted} to ${chain}`,
 			"`zkmoney bridges routes` lists what reaches where",
 		);
-	return routes;
+	return [first, ...rest];
 }
 
 export const routeLabel = (
@@ -242,7 +246,7 @@ export const routeLabel = (
 
 type EscrowArgs = AcrossBridgeEscrowArgs | CctpBridgeEscrowArgs;
 
-/** What differs between the two escrows: their factory's field in the manifest, and their factory calls. */
+/** What differs between the two escrows: their factory's field in the deployment tuple, and their factory calls. */
 const ESCROWS = {
 	across: {
 		field: "acrossBridgeEscrowFactory",
@@ -293,28 +297,6 @@ const ESCROWS = {
 const sameAddress = (a: string, b: string) =>
 	a.toLowerCase() === b.toLowerCase();
 
-const manifestEntries = new WeakMap<
-	ReadOnlyRuntime,
-	Promise<Record<string, unknown>>
->();
-
-/** The pinned manifest entry as published, which names the bridge factories the wallet's tuple leaves out. */
-function manifestEntry(rt: ReadOnlyRuntime): Promise<Record<string, unknown>> {
-	let entry = manifestEntries.get(rt);
-	if (!entry) {
-		entry = (async () => {
-			const response = await fetch(rt.config.oxide.manifestUrl);
-			if (!response.ok)
-				fail(`the oxide manifest answered HTTP ${response.status}`);
-			return selectDeployment(await response.json(), {
-				portal: rt.tuple.portal,
-			});
-		})();
-		manifestEntries.set(rt, entry);
-	}
-	return entry;
-}
-
 const daiAbi = [
 	{
 		type: "function",
@@ -332,9 +314,7 @@ async function bridgeFactory(
 ): Promise<Address> {
 	const { field } = ESCROWS[bridge];
 	const named =
-		rt.config.bridgeEscrowFactories[bridge]?.value ??
-		(bridge === "across" ? rt.tuple.acrossBridgeEscrowFactory : undefined) ??
-		(await manifestEntry(rt))[field];
+		rt.config.bridgeEscrowFactories[bridge]?.value ?? rt.tuple[field];
 	if (named === undefined)
 		fail(
 			`the ${rt.network} manifest names no ${BRIDGE_NAMES[bridge]} escrow factory`,
@@ -374,10 +354,7 @@ async function quoteRunTip(
 	run: { factory: Address; calldata: Hex; escrow: Address; funding: bigint },
 ): Promise<bigint> {
 	const dai = rt.tuple.token as Address;
-	const [balanceOfSlot, executor] = await Promise.all([
-		findBalanceOfSlot(rt.l1 as never, dai),
-		withdrawalExecutor(rt),
-	]);
+	const balanceOfSlot = await findBalanceOfSlot(rt.l1 as never, dai);
 	const quote = await quoteL1Operation(rt.l1 as never, {
 		executor: tuplePortal(rt.tuple, "operationExecutor"),
 		sender: SIMULATION_SENDER,
@@ -644,32 +621,45 @@ export async function quoteBridge(
 	const quotes = settled.flatMap((s) =>
 		s.status === "fulfilled" ? [s.value] : [],
 	);
-	if (!quotes.length) {
-		const reasons = settled.map((s) =>
-			s.status === "rejected" ? s.reason : undefined,
-		);
-		if (process.env.ZKMONEY_DEBUG)
-			for (const reason of reasons) note(String(reason?.stack ?? reason));
-		const hints = new Set(
-			reasons.flatMap((r) => (r instanceof CliError && r.hint ? [r.hint] : [])),
-		);
-		fail(
-			reasons
-				.map((reason, i) => {
-					const message =
-						reason instanceof Error ? reason.message : String(reason);
-					return `${routeLabel(routes[i]!)}: ${message.split("\n")[0]}`;
-				})
-				.join("; "),
-			hints.size
-				? [...hints].join("; ")
-				: "`zkmoney bridges routes` lists the other routes",
-		);
-	}
+	if (!quotes.length) refuseRoutes(routes, settled);
 	return quotes.reduce((best, quote) =>
 		atWad(quote) > atWad(best) ? quote : best,
 	);
 }
+
+/** Says why each route gave no quote, with the hints the refusals carry. */
+function refuseRoutes(
+	routes: BridgeRoute[],
+	settled: PromiseSettledResult<BridgeQuote>[],
+): never {
+	const refusals = routes.flatMap((route, i) => {
+		const outcome = settled[i];
+		return outcome?.status === "rejected"
+			? [{ route, reason: outcome.reason as unknown }]
+			: [];
+	});
+	if (process.env.ZKMONEY_DEBUG)
+		for (const { reason } of refusals)
+			note(String((reason as { stack?: string })?.stack ?? reason));
+	const hints = new Set(
+		refusals.flatMap(({ reason }) =>
+			reason instanceof CliError && reason.hint ? [reason.hint] : [],
+		),
+	);
+	fail(
+		refusals
+			.map(({ route, reason }) => `${routeLabel(route)}: ${firstLine(reason)}`)
+			.join("; "),
+		hints.size
+			? [...hints].join("; ")
+			: "`zkmoney bridges routes` lists the other routes",
+	);
+}
+
+const firstLine = (err: unknown): string => {
+	const [line = ""] = errorMessage(err).split("\n");
+	return line;
+};
 
 export interface BridgeQuoteInput {
 	amount: string;
@@ -694,16 +684,12 @@ export interface QuotedBridge {
 
 type ProofEstimate = { proof?: FasterProof; error?: unknown };
 
-const firstLine = (err: unknown) =>
-	(err instanceof Error ? err.message : String(err)).split("\n")[0]!;
-
 /** Why the node gave no proof estimate, and what fixes a missing key. */
 const proofRefusal = (err: unknown) =>
 	/Error 40[13] from server/.test(firstLine(err))
 		? "the node wants a key; `zkmoney config set node.apiKey <key>` saves one"
 		: firstLine(err);
 
-/** Prices a bridge as `bridge` does, from reads alone: it unlocks, signs and writes nothing. */
 /**
  * The routes `bridge` sends through: Across where it reaches, since only an Across burn names its
  * escrow in a memo the wallet reads back. A route named with `--via` stands.
@@ -713,6 +699,7 @@ export function sendableRoutes(routes: BridgeRoute[]): BridgeRoute[] {
 	return across.length ? across : routes;
 }
 
+/** Prices a bridge as `bridge` does, from reads alone: it unlocks, signs and writes nothing. */
 export async function quoteBridgeTransfer(
 	rt: ReadOnlyRuntime,
 	input: BridgeQuoteInput,
@@ -934,6 +921,179 @@ export interface BridgeInput {
 	faster?: boolean;
 }
 
+/** A bridge-out that is screened, quoted and covered by the balance. */
+interface BridgePlan {
+	recipient: WithdrawRecipient;
+	amount: ParsedAmount;
+	quote: BridgeQuote;
+	/** The Across route the burn's memo names. */
+	across: AcrossBridgeRoute;
+	proverTip: bigint;
+	/** What the withdrawal executor takes. */
+	withdrawalFee: bigint;
+}
+
+/**
+ * The escrow a plan burns into: its address, the args it commits to and the L1 run the burn
+ * broadcasts. A factory with another args layout could never deploy it and the burned DAI would be
+ * lost, so the factory is asked to predict the same address first.
+ */
+async function buildEscrow(rt: Runtime, plan: BridgePlan, nonce: Hex) {
+	const { recipient, amount, quote, proverTip } = plan;
+	const { unlocked, account } = await rt.account();
+	const broadcaster = tuplePortal(rt.tuple, "l2Broadcaster");
+	const escrow = {
+		broadcaster: BroadcasterContract.at(
+			AztecAddress.fromStringUnsafe(broadcaster),
+			await rt.broadcasterArtifact(broadcaster),
+			rt.wallet as never,
+		),
+		dai: EthAddress.fromString(rt.tuple.token),
+		from: account.getAddress(),
+		plainWithdrawalExecutor: {
+			address: EthAddress.fromString(
+				tuplePortal(rt.tuple, "plainWithdrawalExecutor"),
+			),
+			fee: plan.withdrawalFee,
+		},
+		amount: amount.atomic,
+		withdrawalRelayerTip: WITHDRAW_RELAYER_TIP,
+		proverTip,
+		portal: EthAddress.fromString(tuplePortal(rt.tuple, "portal")),
+		recoveryAccount: EthAddress.fromString(await recoveryAccountOf(rt)),
+		relayerTip: quote.escrowTip,
+		nonce,
+		recoverySalt: deriveSwapEscrowRecoverySalt(unlocked.masterSecret, nonce),
+		recipient: EthAddress.fromString(recipient.address),
+	};
+	const factory = EthAddress.fromString(quote.factory);
+	const built = quote.across
+		? buildAcrossBridgeOnWithdraw({
+				...escrow,
+				acrossBridgeEscrowFactory: factory,
+				route: quote.across,
+				acrossFee: quote.bridgeFee,
+			})
+		: buildCctpBridgeOnWithdraw({
+				...escrow,
+				cctpBridgeEscrowFactory: factory,
+				destination: quote.cctp ?? fail("the quote names no bridge"),
+				minFinalityThreshold: CCTP_FINALITY,
+				maxFee: quote.bridgeFee,
+			});
+	if (built.operation.kind !== "withdraw")
+		fail("the bridge escrow built no withdrawal");
+	const predicted = await ESCROWS[quote.route.bridge].predictOnChain(
+		rt,
+		quote.factory,
+		built.escrowArgs,
+	);
+	if (!sameAddress(predicted, built.escrow.toString()))
+		fail(
+			`the ${BRIDGE_NAMES[quote.route.bridge]} escrow factory predicts another escrow`,
+		);
+	return {
+		address: built.escrow,
+		args: built.escrowArgs,
+		l1Operation: built.l1Operation,
+		userPayload: built.operation.userPayload,
+	};
+}
+
+/** The burn of a planned bridge-out into its escrow, and the transfer its record keeps. */
+async function burnIntoEscrow(
+	rt: Runtime,
+	plan: BridgePlan,
+	onStage: (stage: WithdrawStage) => void,
+): Promise<BridgeTransfer> {
+	const { recipient, amount, quote, proverTip, withdrawalFee: fee } = plan;
+	const tokenService = await rt.tokenService();
+	const token = await tokenService.fetchTokenInformation();
+	const { unlocked, account } = await rt.account();
+	const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);
+	const nonce = Fr.random().toString() as Hex;
+	const escrow = await buildEscrow(rt, plan, nonce);
+	const scanFrom = (await rt.l1.getBlockNumber()).toString();
+	const operationId = nextOperationId("withdraw");
+	// The burn names its escrow in its memo so a restore can rebuild it.
+	const withdrawal: WithdrawalOptions = {
+		tuple: rt.tuple,
+		l1: rt.l1,
+		escrow: {
+			escrow: escrow.address,
+			userPayload: escrow.userPayload,
+			l1Operation: escrow.l1Operation,
+			withdrawalFee: fee,
+			memo: {
+				bridge: {
+					provider: "across",
+					chainId: Number(plan.across.destinationChainId),
+					token: quote.route.asset,
+					recipient: recipient.address,
+					factory: quote.factory,
+					fee: quote.bridgeFee,
+					minReceived: quote.minReceived,
+					recoveryCommitment: escrow.args.recoveryCommitment as Hex,
+					relayerTip: quote.escrowTip,
+					nonce,
+				},
+			},
+		},
+	};
+	const { record, mined } = await runBurn(rt, {
+		operationId,
+		record: {
+			recipient: escrow.address.toString(),
+			recipientProvenance: "saved-recipient",
+			amount: formatUnits(amount.atomic, token.decimals),
+			rawAmount: amount.atomic.toString(),
+			relayerTip: WITHDRAW_RELAYER_TIP.toString(),
+			proverTip: proverTip.toString(),
+			withdrawalFee: fee.toString(),
+			tokenSymbol: token.symbol,
+			tokenDecimals: token.decimals,
+			phase: "submitting",
+			startTime: Date.now(),
+			deployment: currentDeployment(rt),
+		},
+		burn: (_record, onTxHash) => {
+			onStage("proving");
+			return tokenService.exitToL1PrivateSponsored(
+				escrow.address,
+				amount.atomic.toString(),
+				sponsor,
+				{
+					operationId,
+					userAccount: account,
+					useRawAmount: true,
+					proverTip,
+					onTxHash,
+					withdrawal,
+				},
+			);
+		},
+	});
+	if (mined && sponsor.subscribe) noteSubscribed(account, sponsor);
+	onStage("submitting");
+	return {
+		...quote.route,
+		recipient: recipient.address,
+		...(recipient.alias ? { recipientAlias: recipient.alias } : {}),
+		amount: amount.atomic.toString(),
+		withdrawalLocalId: record.localId,
+		factory: quote.factory,
+		escrow: escrow.address.toString() as Address,
+		escrowArgs: storedArgs(escrow.args),
+		escrowTip: quote.escrowTip.toString(),
+		...(proverTip ? { proverTip: proverTip.toString() } : {}),
+		bridgeFee: quote.bridgeFee.toString(),
+		expected: quote.expected.toString(),
+		minReceived: quote.minReceived.toString(),
+		decimals: quote.decimals,
+		scanFrom,
+	};
+}
+
 export async function bridge(
 	rt: Runtime,
 	input: BridgeInput,
@@ -967,7 +1127,7 @@ export async function bridge(
 	const args = {
 		to: recipient.address,
 		chain,
-		asset: routes[0]!.asset,
+		asset: routes[0].asset,
 		via: via ?? null,
 		amount: amount.atomic.toString(),
 	};
@@ -977,185 +1137,35 @@ export async function bridge(
 		const replay = await records.once(BRIDGE_KIND, id, args, async () => done);
 		return { id, transfer: replay.result, replayed: replay.replayed };
 	}
-	const { unlocked, account } = await rt.account();
-	// Screened before any record exists; a screener that cannot answer blocks.
-	const verdict = await screenerFor(rt)
-		.screen(recipient.address)
-		.catch((err: unknown) =>
-			fail(
-				`the recipient could not be screened: ${err instanceof Error ? err.message : String(err)}`,
-				"try again",
-			),
-		);
-	if (!verdict.compliant)
-		fail(verdict.reason?.message ?? "this address cannot receive withdrawals");
+	// Screened before any record exists.
+	await screenRecipient(rt, recipient.address, "try again");
 	const faster = input.faster ? await quoteFasterProof(rt) : undefined;
 	const proverTip = faster?.proverTip ?? 0n;
-	const fee = await withdrawalFee(rt);
+	const executorFee = await withdrawalFee(rt);
 	const quote = await quoteBridge(rt, sendableRoutes(routes), {
 		amount: amount.atomic,
 		proverTip,
-		withdrawalFee: fee,
+		withdrawalFee: executorFee,
 		recipient: recipient.address,
 	});
-	const balance = await tokenService.getBalance();
-	if (balance < amount.atomic)
-		fail(
-			`the balance is ${formatAmount(balance, token.decimals, token.symbol)}, below ${formatAmount(
-				amount.atomic,
-				token.decimals,
-				token.symbol,
-			)}`,
-		);
-	// A burn names its escrow in its memo so a restore can rebuild it; the wallet's memo has no CCTP form.
-	if (!quote.across)
+	requireBalance(await tokenService.getBalance(), amount.atomic, token);
+	// The wallet's memo has no CCTP form, so only an Across burn can name its escrow.
+	const across = quote.across;
+	if (!across)
 		fail(
 			`${BRIDGE_NAMES[quote.route.bridge]} bridge-outs are not supported by this wallet release`,
 			"send it through Across: `--via across`",
 		);
-	const across = quote.across;
-	const handle = await records.once<BridgeTransfer>(
-		BRIDGE_KIND,
-		id,
-		args,
-		async () => {
-			const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);
-			const nonce = Fr.random().toString() as Hex;
-			const broadcaster = tuplePortal(rt.tuple, "l2Broadcaster");
-			const escrow = {
-				broadcaster: BroadcasterContract.at(
-					AztecAddress.fromStringUnsafe(broadcaster),
-					await rt.broadcasterArtifact(broadcaster),
-					rt.wallet as never,
-				),
-				dai: EthAddress.fromString(rt.tuple.token),
-				from: account.getAddress(),
-				plainWithdrawalExecutor: {
-					address: EthAddress.fromString(
-						tuplePortal(rt.tuple, "plainWithdrawalExecutor"),
-					),
-					fee,
-				},
-				amount: amount.atomic,
-				withdrawalRelayerTip: WITHDRAW_RELAYER_TIP,
-				proverTip,
-				portal: EthAddress.fromString(tuplePortal(rt.tuple, "portal")),
-				recoveryAccount: EthAddress.fromString(await recoveryAccountOf(rt)),
-				relayerTip: quote.escrowTip,
-				nonce,
-				recoverySalt: deriveSwapEscrowRecoverySalt(
-					unlocked.masterSecret,
-					nonce,
-				),
-				recipient: EthAddress.fromString(recipient.address),
-			};
-			const factory = EthAddress.fromString(quote.factory);
-			const built = quote.across
-				? buildAcrossBridgeOnWithdraw({
-						...escrow,
-						acrossBridgeEscrowFactory: factory,
-						route: quote.across,
-						acrossFee: quote.bridgeFee,
-					})
-				: buildCctpBridgeOnWithdraw({
-						...escrow,
-						cctpBridgeEscrowFactory: factory,
-						destination: quote.cctp!,
-						minFinalityThreshold: CCTP_FINALITY,
-						maxFee: quote.bridgeFee,
-					});
-			if (built.operation.kind !== "withdraw")
-				fail("the bridge escrow built no withdrawal");
-			// A factory with another args layout could never deploy this escrow, and the burned DAI would be lost.
-			const predicted = await ESCROWS[quote.route.bridge].predictOnChain(
-				rt,
-				quote.factory,
-				built.escrowArgs,
-			);
-			if (!sameAddress(predicted, built.escrow.toString()))
-				fail(
-					`the ${BRIDGE_NAMES[quote.route.bridge]} escrow factory predicts another escrow`,
-				);
-			const userPayload = built.operation.userPayload;
-			const scanFrom = (await rt.l1.getBlockNumber()).toString();
-			const operationId = nextOperationId("withdraw");
-			const { record, mined } = await runBurn(rt, {
-				operationId,
-				record: {
-					recipient: built.escrow.toString(),
-					recipientProvenance: "saved-recipient",
-					amount: formatUnits(amount.atomic, token.decimals),
-					rawAmount: amount.atomic.toString(),
-					relayerTip: WITHDRAW_RELAYER_TIP.toString(),
-					proverTip: proverTip.toString(),
-					withdrawalFee: fee.toString(),
-					tokenSymbol: token.symbol,
-					tokenDecimals: token.decimals,
-					phase: "submitting",
-					startTime: Date.now(),
-					deployment: currentDeployment(rt),
-				},
-				burn: (_record, onTxHash) => {
-					onStage("proving");
-					return tokenService.exitToL1PrivateSponsored(
-						built.escrow,
-						amount.atomic.toString(),
-						sponsor,
-						{
-							operationId,
-							userAccount: account,
-							useRawAmount: true,
-							proverTip,
-							onTxHash,
-							withdrawal: {
-								tuple: rt.tuple,
-								l1: rt.l1,
-								escrow: {
-									escrow: built.escrow,
-									userPayload,
-									l1Operation: built.l1Operation,
-									withdrawalFee: fee,
-									memo: {
-										bridge: {
-											provider: "across",
-											chainId: Number(across.destinationChainId),
-											token: quote.route.asset,
-											recipient: recipient.address,
-											factory: quote.factory,
-											fee: quote.bridgeFee,
-											minReceived: quote.minReceived,
-											recoveryCommitment: built.escrowArgs
-												.recoveryCommitment as Hex,
-											relayerTip: quote.escrowTip,
-											nonce,
-										},
-									},
-								},
-							},
-						},
-					);
-				},
-			});
-			if (mined && sponsor.subscribe) noteSubscribed(account, sponsor);
-			onStage("submitting");
-			return {
-				...quote.route,
-				recipient: recipient.address,
-				...(recipient.alias ? { recipientAlias: recipient.alias } : {}),
-				amount: amount.atomic.toString(),
-				withdrawalLocalId: record.localId,
-				factory: quote.factory,
-				escrow: built.escrow.toString() as Address,
-				escrowArgs: storedArgs(built.escrowArgs),
-				escrowTip: quote.escrowTip.toString(),
-				...(proverTip ? { proverTip: proverTip.toString() } : {}),
-				bridgeFee: quote.bridgeFee.toString(),
-				expected: quote.expected.toString(),
-				minReceived: quote.minReceived.toString(),
-				decimals: quote.decimals,
-				scanFrom,
-			};
-		},
+	const plan: BridgePlan = {
+		recipient,
+		amount,
+		quote,
+		across,
+		proverTip,
+		withdrawalFee: executorFee,
+	};
+	const handle = await records.once<BridgeTransfer>(BRIDGE_KIND, id, args, () =>
+		burnIntoEscrow(rt, plan, onStage),
 	);
 	return { id, transfer: handle.result, replayed: handle.replayed, faster };
 }
@@ -1455,29 +1465,13 @@ export async function waitForBridge(
 	);
 }
 
-/**
- * The exits from an escrow holding funds, sent from `privateKey`, which pays the gas. Without `to`, run the escrow
- * nobody ran, which pays the sender its tip. With `to`, send what it holds there instead, signed by this account's
- * OxideAccount: the only way back for an Across refund.
- */
-export async function recoverBridge(
+/** The escrow's recovery account and salt, checked to rebuild its commitment and its address. */
+async function escrowRecovery(
 	rt: Runtime,
-	input: { id: string; to?: Address },
-	privateKey: Hex,
-): Promise<{ txHashes: Hex[] }> {
-	const records = new Records(rt.storage);
-	const stored = await records.get<BridgeTransfer>(BRIDGE_KIND, input.id);
-	const transfer = stored?.result;
-	if (!stored || !transfer)
-		fail(`no bridge "${input.id}"`, "`zkmoney bridges list` shows them");
-	if (transfer.recovered)
-		fail(
-			`this bridge's escrow was already recovered to ${transfer.recovered.to}`,
-		);
-	if (transfer.delivery?.state === "arrived")
-		fail("this bridge already delivered");
+	transfer: BridgeTransfer,
+	args: EscrowArgs,
+) {
 	const { unlocked } = await rt.account();
-	const args = escrowArgsOf(transfer);
 	const recovery = {
 		account: await recoveryAccountOf(rt),
 		salt: deriveSwapEscrowRecoverySalt(unlocked.masterSecret, args.nonce),
@@ -1494,6 +1488,15 @@ export async function recoverBridge(
 		)
 	)
 		fail(`this account's keys do not rebuild escrow ${transfer.escrow}`);
+	return recovery;
+}
+
+/** What the escrow holds of each token it can hold: DAI first, then Across's input token. */
+async function escrowHoldings(
+	rt: Runtime,
+	transfer: BridgeTransfer,
+	args: EscrowArgs,
+) {
 	const dai = rt.tuple.token as Address;
 	const tokens =
 		"acrossInputToken" in args
@@ -1518,9 +1521,37 @@ export async function recoverBridge(
 			"the escrow holds nothing",
 			"`zkmoney bridges get` shows whether its burn is released or its bridge already ran",
 		);
+	return holdings;
+}
+
+/**
+ * The exits from an escrow holding funds, sent from `privateKey`, which pays the gas. Without `to`, run the escrow
+ * nobody ran, which pays the sender its tip. With `to`, send what it holds there instead, signed by this account's
+ * OxideAccount: the only way back for an Across refund.
+ */
+export async function recoverBridge(
+	rt: Runtime,
+	input: { id: string; to?: Address },
+	privateKey: Hex,
+): Promise<{ txHashes: Hex[] }> {
+	const records = new Records(rt.storage);
+	const stored = await records.get<BridgeTransfer>(BRIDGE_KIND, input.id);
+	const transfer = stored?.result;
+	if (!stored || !transfer)
+		fail(`no bridge "${input.id}"`, "`zkmoney bridges list` shows them");
+	if (transfer.recovered)
+		fail(
+			`this bridge's escrow was already recovered to ${transfer.recovered.to}`,
+		);
+	if (transfer.delivery?.state === "arrived")
+		fail("this bridge already delivered");
+	const args = escrowArgsOf(transfer);
+	const recovery = await escrowRecovery(rt, transfer, args);
+	const holdings = await escrowHoldings(rt, transfer, args);
 	const send = l1Sender(rt, privateKey);
 	if (!input.to) {
-		if (holdings[0]![1] <= args.relayerTip)
+		const [, daiHeld] = holdings[0];
+		if (daiHeld <= args.relayerTip)
 			fail(
 				"the escrow holds no more DAI than its tip, so running it would move nothing",
 				"send what it holds to an Ethereum address with --to",

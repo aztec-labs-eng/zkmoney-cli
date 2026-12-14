@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
 import { HttpRequestError } from "viem";
+import { describe, expect, it } from "vitest";
 import {
 	amount,
 	fields,
@@ -7,6 +7,7 @@ import {
 	shorten,
 	signed,
 	table,
+	warningLine,
 } from "../src/output.ts";
 
 describe("output", () => {
@@ -56,5 +57,24 @@ describe("rpcRefusal", () => {
 			"rpc.example refused the request (HTTP 403): Archive requests require a personal token.",
 		);
 		expect(rpcRefusal(new Error("something else"))).toBeUndefined();
+	});
+
+	it("prints a warning as one line: an error's short message, else its first line", () => {
+		const viemLike = Object.assign(
+			new Error("Request exceeds defined limit.\n\nURL: https://rpc"),
+			{
+				shortMessage: "Request exceeds defined limit.",
+			},
+		);
+		expect(warningLine(["[unknown]", viemLike])).toBe(
+			"[unknown] Request exceeds defined limit.",
+		);
+		expect(
+			warningLine([
+				"[unknown]",
+				new Error("0xabc not observed yet\n    at readBalance"),
+			]),
+		).toBe("[unknown] 0xabc not observed yet");
+		expect(warningLine(["plain", 3])).toBe("plain 3");
 	});
 });

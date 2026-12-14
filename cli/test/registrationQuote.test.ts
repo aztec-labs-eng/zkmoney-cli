@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
 import {
 	Network,
 	REGISTRATION_ASK_DEPOSIT_TOTAL,
 	registrationFloor,
 } from "@obsidion/core/constants";
+import { describe, expect, it } from "vitest";
 import type { SipaFundingToken } from "../src/frontCore.ts";
 import { sipaFundingTokens } from "../src/runtime/depositFacts.ts";
 import {

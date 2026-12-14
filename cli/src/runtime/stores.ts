@@ -3,6 +3,8 @@
  * opens the same stores in its account session; the CLI opens only the ones its commands read.
  */
 import {
+	type BalanceStore,
+	type Contacts,
 	createBalanceStore,
 	createContacts,
 	createNameClaims,
@@ -12,8 +14,6 @@ import {
 	createSipaDeposits,
 	createTransfers,
 	createWithdrawals,
-	type BalanceStore,
-	type Contacts,
 	type NameClaims,
 	type Operations,
 	type Paylinks,
@@ -45,8 +45,13 @@ function lazy<K extends keyof Stores>(
 	open: () => Stores[K],
 ): Stores[K] {
 	let stores = opened.get(storage);
-	if (!stores) opened.set(storage, (stores = {}));
-	return (stores[key] ??= open()) as Stores[K];
+	if (!stores) {
+		stores = {};
+		opened.set(storage, stores);
+	}
+	const held: Stores[K] = stores[key] ?? open();
+	stores[key] = held;
+	return held;
 }
 
 /** The account's stores. Older CLI builds kept front-core's legacy keys in this file; each store migrates them. */

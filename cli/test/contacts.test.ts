@@ -1,19 +1,19 @@
-import type { Contact } from "../src/frontCore.ts";
 import { describe, expect, it } from "vitest";
 import { findContact } from "../src/commands/contacts.ts";
+import type { Contact } from "../src/frontCore.ts";
 
 describe("findContact", () => {
 	const book: Contact[] = [
-		{ name: "Alice", address: "0x" + "1".repeat(64), tag: "alice" },
+		{ name: "Alice", address: `0x${"1".repeat(64)}`, tag: "alice" },
 		{
 			name: "Ledger",
-			address: "0x" + "2".repeat(40),
+			address: `0x${"2".repeat(40)}`,
 			addressKind: "ethereum-l1",
 			l1Wallet: { provider: "manual", provenance: "saved-recipient" },
 		},
 		{
 			name: "Gone",
-			address: "0x" + "3".repeat(40),
+			address: `0x${"3".repeat(40)}`,
 			addressKind: "ethereum-l1",
 			l1Wallet: {
 				provider: "manual",

@@ -1,13 +1,13 @@
 /** A P-256 key file standing in for a passkey: signs the exact witness a security key would. */
 import { randomBytes } from "node:crypto";
 import { p256 } from "@noble/curves/p256";
+import type { WebAuthnSignResult } from "@obsidion/sdk";
 import {
 	type Authenticator,
 	base64url,
 	clientDataJSON,
 	sha256,
 } from "./authenticator.ts";
-import type { WebAuthnSignResult } from "@obsidion/sdk";
 
 /** The fixed 37-byte header: rpIdHash ‖ flags (UP|UV) ‖ counter. */
 function authenticatorData(rpId: string): Uint8Array {

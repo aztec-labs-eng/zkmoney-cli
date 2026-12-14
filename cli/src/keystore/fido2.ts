@@ -77,19 +77,19 @@ export async function fido2ToolsInstalled(): Promise<boolean> {
 
 /** libfido2 prints authenticator data CBOR-wrapped as a byte string; unwrap when it did. */
 function unwrapAuthData(bytes: Uint8Array): Uint8Array {
-	if (bytes[0] === 0x58) return bytes.subarray(2, 2 + bytes[1]!);
+	if (bytes[0] === 0x58) return bytes.subarray(2, 2 + bytes[1]);
 	if (bytes[0] === 0x59)
-		return bytes.subarray(4, 4 + ((bytes[2]! << 8) | bytes[3]!));
+		return bytes.subarray(4, 4 + ((bytes[2] << 8) | bytes[3]));
 	return bytes;
 }
 
 /** The P-256 public key out of attested credential data: the COSE key's x and y entries. */
 function publicKeyFromAuthData(authData: Uint8Array): { x: Buffer; y: Buffer } {
-	if (!(authData[32]! & 0x40))
+	if (!(authData[32] & 0x40))
 		throw new Error(
 			"the credential's authenticator data carries no attested key",
 		);
-	const credIdLen = (authData[53]! << 8) | authData[54]!;
+	const credIdLen = (authData[53] << 8) | authData[54];
 	const cose = authData.subarray(55 + credIdLen);
 	const find = (label: number) => {
 		// COSE EC2 labels -2 (x) and -3 (y) encode as 0x21 / 0x22, each followed by a 32-byte string (0x58 0x20).
@@ -204,7 +204,7 @@ export class Fido2Authenticator implements Authenticator {
 		const { stdout } = await runWithInput(
 			"fido2-assert",
 			args,
-			lines.join("\n") + "\n",
+			`${lines.join("\n")}\n`,
 		);
 		// client data hash, rp id, authenticator data, signature, hmac secret (with -h)
 		const out = stdout.split("\n").map((l) => l.trim());
@@ -232,7 +232,7 @@ export class Fido2Authenticator implements Authenticator {
 			),
 			salt,
 		);
-		if (!hmacSecret || hmacSecret.length !== 32)
+		if (hmacSecret?.length !== 32)
 			throw new Error(
 				"the security key returned no PRF output; it may lack hmac-secret",
 			);

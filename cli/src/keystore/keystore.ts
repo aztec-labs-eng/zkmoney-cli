@@ -24,15 +24,16 @@ import { MSK_PRF_SALT } from "@obsidion/core/constants";
 import { deriveMskFromPrfOutput } from "@obsidion/sdk";
 import { type Authenticator, contextualizedPrfSalt } from "./authenticator.ts";
 import {
+	createFido2Credential,
 	Fido2Authenticator,
 	type Fido2Credential,
-	createFido2Credential,
 	listFido2Devices,
 } from "./fido2.ts";
 import { SoftwareAuthenticator } from "./software.ts";
 
 export interface AccountFile {
 	version: 1;
+	/** The profile directory the file was made in. */
 	network: string;
 	rpId: string;
 	kind: "software" | "fido2";
@@ -57,8 +58,9 @@ interface Sealed {
 	data: string;
 }
 
-export const accountPath = (home: string, network: string) =>
-	join(home, network, "account.json");
+/** A profile's account file: `dir` is the profile's directory under `home`. */
+export const accountPath = (home: string, dir: string) =>
+	join(home, dir, "account.json");
 
 function seal(plain: string, passphrase: string): Sealed {
 	const salt = randomBytes(16);
@@ -90,22 +92,22 @@ function unseal(sealed: Sealed, passphrase: string): string {
 
 export function readAccountFile(
 	home: string,
-	network: string,
+	dir: string,
 ): AccountFile | undefined {
-	const path = accountPath(home, network);
+	const path = accountPath(home, dir);
 	if (!existsSync(path)) return undefined;
 	return JSON.parse(readFileSync(path, "utf8")) as AccountFile;
 }
 
 export function writeAccountFile(
 	home: string,
-	network: string,
+	dir: string,
 	file: AccountFile,
 ): void {
-	const path = accountPath(home, network);
+	const path = accountPath(home, dir);
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const tmp = `${path}.tmp`;
-	writeFileSync(tmp, JSON.stringify(file, null, 2) + "\n", { mode: 0o600 });
+	writeFileSync(tmp, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
 	renameSync(tmp, path);
 	chmodSync(path, 0o600);
 }
@@ -121,7 +123,7 @@ export interface UnlockedAccount {
 /** Create the account file. A security key is used when one is plugged in, unless `kind` says otherwise. */
 export async function createAccountFile(opts: {
 	home: string;
-	network: string;
+	dir: string;
 	rpId: string;
 	kind?: "software" | "fido2" | "auto";
 	userName: string;
@@ -138,25 +140,26 @@ export async function createAccountFile(opts: {
 		);
 	}
 	const now = new Date().toISOString();
-	if (devices.length > 0) {
+	const [device] = devices;
+	if (device) {
 		const credential = await createFido2Credential(
-			devices[0]!.path,
+			device.path,
 			opts.rpId,
 			opts.userName,
 		);
 		const file: AccountFile = {
 			version: 1,
-			network: opts.network,
+			network: opts.dir,
 			rpId: opts.rpId,
 			kind: "fido2",
 			createdAt: now,
 			fido2: credential,
 		};
-		writeAccountFile(opts.home, opts.network, file);
+		writeAccountFile(opts.home, opts.dir, file);
 		return {
 			file,
 			chosen: "fido2",
-			reason: `security key ${devices[0]!.label}`,
+			reason: `security key ${device.label}`,
 		};
 	}
 	const key = SoftwareAuthenticator.generate(opts.rpId);
@@ -167,7 +170,7 @@ export async function createAccountFile(opts: {
 	const pass = passphrase();
 	const file: AccountFile = {
 		version: 1,
-		network: opts.network,
+		network: opts.dir,
 		rpId: opts.rpId,
 		kind: "software",
 		createdAt: now,
@@ -179,7 +182,7 @@ export async function createAccountFile(opts: {
 				}
 			: secrets,
 	};
-	writeAccountFile(opts.home, opts.network, file);
+	writeAccountFile(opts.home, opts.dir, file);
 	const reason =
 		kind === "auto"
 			? "no security key found, so a key file was made"
@@ -196,12 +199,12 @@ export async function createAccountFile(opts: {
 /** Open the account file and rebuild its authenticator and master secret. A security key asserts once for the PRF. */
 export async function unlockAccount(
 	home: string,
-	network: string,
+	dir: string,
 ): Promise<UnlockedAccount> {
-	const file = readAccountFile(home, network);
+	const file = readAccountFile(home, dir);
 	if (!file)
 		throw new Error(
-			`no account for ${network} under ${home}; run "zkmoney account init" first`,
+			`no account for ${dir} under ${home}; run "zkmoney account init" first`,
 		);
 	if (file.kind === "fido2") {
 		if (!file.fido2)
@@ -243,12 +246,12 @@ export async function unlockAccount(
 
 export function rememberIdentity(
 	home: string,
-	network: string,
+	dir: string,
 	identity: NonNullable<AccountFile["identity"]>,
 ): void {
-	const file = readAccountFile(home, network);
+	const file = readAccountFile(home, dir);
 	if (!file) return;
-	writeAccountFile(home, network, {
+	writeAccountFile(home, dir, {
 		...file,
 		identity: { ...file.identity, ...identity },
 	});

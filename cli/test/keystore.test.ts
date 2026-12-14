@@ -1,10 +1,10 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
 import { p256 } from "@noble/curves/p256";
+import { MSK_PRF_SALT } from "@obsidion/core/constants";
 import { afterEach, describe, expect, it } from "vitest";
-import { SoftwareAuthenticator } from "../src/keystore/software.ts";
 import {
 	contextualizedPrfSalt,
 	sha256,
@@ -15,7 +15,7 @@ import {
 	readAccountFile,
 	unlockAccount,
 } from "../src/keystore/keystore.ts";
-import { MSK_PRF_SALT } from "@obsidion/core/constants";
+import { SoftwareAuthenticator } from "../src/keystore/software.ts";
 
 const homes: string[] = [];
 const home = () => {
@@ -74,7 +74,7 @@ describe("account file", () => {
 		const dir = home();
 		const { chosen } = await createAccountFile({
 			home: dir,
-			network: "sandbox",
+			dir: "sandbox",
 			rpId: "localhost",
 			kind: "software",
 			userName: "t",
@@ -91,7 +91,7 @@ describe("account file", () => {
 		process.env.ZKMONEY_PASSPHRASE = "correct horse";
 		await createAccountFile({
 			home: dir,
-			network: "sandbox",
+			dir: "sandbox",
 			rpId: "localhost",
 			kind: "software",
 			userName: "t",
