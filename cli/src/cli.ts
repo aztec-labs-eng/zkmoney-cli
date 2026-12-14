@@ -15,13 +15,12 @@ import { paymentsCommand } from "./commands/payments.ts";
 import { registerCommand } from "./commands/register.ts";
 import { sendCommand } from "./commands/send.ts";
 import { withdrawalsCommand, withdrawCommand } from "./commands/withdraw.ts";
-import { briefWarnings, setLoggingEnabled } from "./logging.ts";
+import { quietWallet } from "./logging.ts";
 import { CliError, errorMessage, note, rpcRefusal } from "./output.ts";
 
 // front-core's machines log to stdout, and a warning carries its whole error; only ZKMONEY_DEBUG
 // lets either through the plain output.
-setLoggingEnabled(!!process.env.ZKMONEY_DEBUG);
-if (!process.env.ZKMONEY_DEBUG) briefWarnings();
+if (!process.env.ZKMONEY_DEBUG) quietWallet();
 
 // A closed pipe (`zkmoney txs | head`) is not an error.
 process.stdout.on("error", (err: NodeJS.ErrnoException) => {

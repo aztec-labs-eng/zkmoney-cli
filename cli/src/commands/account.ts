@@ -1,6 +1,5 @@
-import { WEB_PASSKEY_RP_IDS } from "@obsidion/core/constants";
 import { Command } from "commander";
-import { defaultHome, dirOf, networkOf, profileOf } from "../config.ts";
+import { networkOf, refuseRetired, rpIdOf } from "../config.ts";
 import { listFido2Devices } from "../keystore/fido2.ts";
 import {
 	type AccountFile,
@@ -12,24 +11,7 @@ import {
 import { fail, fields, print, shortenIf } from "../output.ts";
 import { allowanceFields, readAllowance } from "../runtime/allowance.ts";
 import { readIdentity } from "../runtime/identity.ts";
-import { flagsOf, withRuntime } from "./shared.ts";
-
-/** The web wallet's relying party for this profile, so a security-key account is shared with it. */
-export function rpIdFor(dir: string): string {
-	// Production builds pass VITE_PASSKEY_RP_ID=wallet.zk.money; the constants table lags behind.
-	if (dir === "mainnet") return "wallet.zk.money";
-	if (dir === "staging") return WEB_PASSKEY_RP_IDS.staging;
-	if (dir === "dev") return WEB_PASSKEY_RP_IDS.dev;
-	return WEB_PASSKEY_RP_IDS.local;
-}
-
-/** Where the account file of the profile in use lives. */
-function target(cmd: Command) {
-	const flags = flagsOf(cmd);
-	const home = flags.home ?? defaultHome();
-	const profile = profileOf(home, flags.profile);
-	return { home, network: networkOf(profile), dir: dirOf(profile) };
-}
+import { profileTarget, withRuntime } from "./shared.ts";
 
 /** `--key` as the keystore takes it; anything but the two named kinds lets it pick. */
 function keyKind(flag: string): "fido2" | "software" | "auto" {
@@ -41,16 +23,17 @@ async function init(
 	opts: { key: string; name: string },
 	cmd: Command,
 ): Promise<void> {
-	const { home, dir } = target(cmd);
-	if (readAccountFile(home, dir))
+	const { home, profile, flags } = profileTarget(cmd);
+	refuseRetired(flags);
+	if (readAccountFile(home, profile))
 		fail(
-			`an account already exists at ${accountPath(home, dir)}`,
+			`an account already exists at ${accountPath(home, profile)}`,
 			"move it aside to start a new one",
 		);
 	const { file, chosen, reason } = await createAccountFile({
 		home,
-		dir,
-		rpId: rpIdFor(dir),
+		dir: profile,
+		rpId: rpIdOf(profile),
 		kind: keyKind(opts.key),
 		userName: opts.name,
 	});
@@ -59,7 +42,7 @@ async function init(
 			["Passkey", chosen === "fido2" ? "security key" : "key file"],
 			["Why", reason],
 			["Relying party", file.rpId],
-			["Saved to", accountPath(home, dir)],
+			["Saved to", accountPath(home, profile)],
 		]),
 	);
 	print(
@@ -80,13 +63,15 @@ function sealedLine(file: AccountFile): string | undefined {
 }
 
 async function show(opts: { full?: boolean }, cmd: Command): Promise<void> {
-	const { home, network, dir } = target(cmd);
-	const file = readAccountFile(home, dir);
-	if (!file) fail(`no account for ${dir} yet`, "run `zkmoney account init`");
+	const { home, profile, flags } = profileTarget(cmd);
+	refuseRetired(flags);
+	const file = readAccountFile(home, profile);
+	if (!file)
+		fail(`no account for ${profile} yet`, "run `zkmoney account init`");
 	const identity = file.identity;
 	print(
 		fields([
-			["Network", network],
+			["Network", networkOf(profile)],
 			["Passkey", await passkeyLine(file)],
 			["Sealed", sealedLine(file)],
 			["Tag", identity?.tag ? `@${identity.tag}` : "none yet"],
@@ -96,7 +81,7 @@ async function show(opts: { full?: boolean }, cmd: Command): Promise<void> {
 			],
 			["L1 account", shortenIf(identity?.l1Account, opts.full)],
 			["Created", new Date(file.createdAt).toLocaleString()],
-			["File", accountPath(home, dir)],
+			["File", accountPath(home, profile)],
 		]),
 	);
 }

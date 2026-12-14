@@ -26,16 +26,25 @@ const fragment = encodePaylinkInline({
 });
 
 describe("walletOrigin", () => {
-	it("picks the profile's web wallet, or the override", () => {
-		expect(walletOrigin("mainnet", {})).toBe("https://wallet.zk.money");
-		expect(walletOrigin("sandbox", {})).toBe("http://localhost:5173");
+	const staging = { walletUrl: "https://wallet.staging.zk.money" };
+
+	it("picks the deployment's web wallet, or the override", () => {
+		expect(walletOrigin(staging, {})).toBe("https://wallet.staging.zk.money");
+		expect(walletOrigin({ walletUrl: "http://localhost:5173/" }, {})).toBe(
+			"http://localhost:5173",
+		);
 		expect(
-			walletOrigin("mainnet", { ZKMONEY_WALLET_URL: "https://my.wallet/" }),
+			walletOrigin(staging, { ZKMONEY_WALLET_URL: "https://my.wallet/" }),
 		).toBe("https://my.wallet");
-		expect(linkUrl("staging", "abc")).toBe(
+		expect(walletOrigin(staging, { ZKMONEY_WALLET_URL: "" })).toBe(
+			"https://wallet.staging.zk.money",
+		);
+	});
+
+	it("puts a link on the wallet's link page", () => {
+		expect(linkUrl(staging, "abc")).toBe(
 			"https://wallet.staging.zk.money/link#abc",
 		);
-		expect(linkUrl("dev", "abc")).toBe("https://wallet.dev.zk.money/link#abc");
 	});
 });
 

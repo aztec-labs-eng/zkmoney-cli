@@ -1,7 +1,8 @@
 /**
  * One process, one wallet: the Aztec node client, a PXE over an on-disk store, the ObsidionWallet
  * on top, the ContractService fed by the config profile, and the oxide environment read from the
- * manifest. Commands that sign also unlock the account and build the TokenService.
+ * manifest. A command that uses the account unlocks it and builds the TokenService; one that submits
+ * a token batch also connects the enclave's co-signer.
  */
 import { join } from "node:path";
 import type { AztecNode } from "@aztec-labs/aztec.js/node";
@@ -22,6 +23,7 @@ import {
 	type ObsidionAccount,
 	ObsidionWallet,
 	type OxideTokenImmutables,
+	type RegisteredTeeSigner,
 	readNetworkId,
 	resolveInstanceArtifact,
 	TokenService,
@@ -50,8 +52,9 @@ import {
 } from "../keystore/keystore.ts";
 import { fail, note } from "../output.ts";
 import { FileStorageAdapter } from "../storage.ts";
+import { once } from "./once.ts";
 import { resolverOperatorRecord } from "./resolverOperator.ts";
-import { teeSigner } from "./tee.ts";
+import { connectTeeSigner } from "./tee.ts";
 
 export interface Runtime {
 	config: CliConfig;
@@ -70,7 +73,12 @@ export interface Runtime {
 	env(): Promise<OxideRegistrationEnv>;
 	/** The signing account, unlocked from the keystore; a security key asserts once here. */
 	account(): Promise<{ unlocked: UnlockedAccount; account: ObsidionAccount }>;
+	/** The enclave's co-signer for token batches, connected on first use. */
+	teeSigner(): Promise<RegisteredTeeSigner>;
+	/** The account's token service. A read needs no more, so it needs no enclave. */
 	tokenService(): Promise<TokenService>;
+	/** The same token service with the co-signer attached, for the step that submits a batch. */
+	signingTokenService(): Promise<TokenService>;
 	close(): Promise<void>;
 }
 
@@ -155,26 +163,15 @@ function tokenImmutablesSource(l1: PublicClient, tuple: OxideEnvTuple) {
 		l1 as unknown as ConstructorParameters<typeof OxidePortalContract>[0],
 		tuple.portal as Hex,
 	);
-	let immutables: Promise<OxideTokenImmutables> | undefined;
+	const immutables = once(() =>
+		portalTokenImmutables(portal, tuple.l2TokenImmutables),
+	);
 	return (token: AztecAddress): Promise<OxideTokenImmutables> => {
 		if (token.toString().toLowerCase() !== tuple.l2Token.toLowerCase())
 			throw new Error(
 				`no immutables are known for token ${token}; the manifest names ${tuple.l2Token}`,
 			);
-		immutables ??= portalTokenImmutables(portal, tuple.l2TokenImmutables);
-		immutables.catch(() => {
-			immutables = undefined;
-		});
-		return immutables;
-	};
-}
-
-/** `make`, run on the first call and shared by every later one. */
-function once<T>(make: () => Promise<T>): () => Promise<T> {
-	let made: Promise<T> | undefined;
-	return () => {
-		made ??= make();
-		return made;
+		return immutables();
 	};
 }
 
@@ -272,11 +269,13 @@ async function unlock({
 	return { unlocked, account };
 }
 
-/** The token service, co-signed by the enclave. It rejects when the enclave cannot be reached. */
+/** The account's token service, with no co-signer attached and its token contract loaded. */
 async function openTokenService(rt: Runtime): Promise<TokenService> {
 	const { account } = await rt.account();
 	const service = await TokenService.create(rt.wallet, account);
-	service.setTeeSigner(await teeSigner(rt));
+	// `create` leaves the token contract loading in the background. Awaited here, a command that
+	// ends early does not close the store under that load.
+	await service.getTokenContract();
 	return service;
 }
 
@@ -298,7 +297,13 @@ export async function boot(opts: Flags = {}): Promise<Runtime> {
 			),
 		env: once(() => registrationEnv(runtime)),
 		account: once(() => unlock(runtime)),
+		teeSigner: once(() => connectTeeSigner(read)),
 		tokenService: once(() => openTokenService(runtime)),
+		signingTokenService: async () => {
+			const service = await runtime.tokenService();
+			service.setTeeSigner(await runtime.teeSigner());
+			return service;
+		},
 		close: async () => {
 			await pxe.stop?.();
 		},

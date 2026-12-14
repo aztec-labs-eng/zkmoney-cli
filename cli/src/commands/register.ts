@@ -8,7 +8,6 @@ import {
 	type RegistrationBroadcastPayload,
 	resumeOxideRegistration,
 } from "../frontCore.ts";
-import { setLoggingEnabled } from "../logging.ts";
 import { amount, fail, note, print, shorten, time } from "../output.ts";
 import { type Runtime, storagePath } from "../runtime/boot.ts";
 import { Records } from "../runtime/records.ts";
@@ -342,7 +341,6 @@ async function register(
 	opts: RegisterOpts,
 	cmd: Command,
 ): Promise<void> {
-	setLoggingEnabled(Boolean(process.env.ZKMONEY_DEBUG));
 	const tag = normalizeTag(rawTag);
 	if (!tag)
 		fail(
@@ -408,7 +406,6 @@ async function observed(
 }
 
 async function status(opts: { full?: boolean }, cmd: Command): Promise<void> {
-	setLoggingEnabled(Boolean(process.env.ZKMONEY_DEBUG));
 	await withRuntime(cmd, async (rt) => {
 		const ctx = await registrationContext(rt);
 		const latest = await latestRegistration(ctx);

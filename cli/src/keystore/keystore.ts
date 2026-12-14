@@ -33,7 +33,7 @@ import { SoftwareAuthenticator } from "./software.ts";
 
 export interface AccountFile {
 	version: 1;
-	/** The profile directory the file was made in. */
+	/** The profile the file was made under, which names its directory. */
 	network: string;
 	rpId: string;
 	kind: "software" | "fido2";

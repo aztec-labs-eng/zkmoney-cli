@@ -1,11 +1,18 @@
 /** What every command file needs from the program around it: the global flags and a booted runtime. */
 import type { Command } from "commander";
-import { type Flags, loadConfig } from "../config.ts";
+import { defaultHome, type Flags, loadConfig, profileOf } from "../config.ts";
 import { boot, type Runtime, storagePath } from "../runtime/boot.ts";
 import { FileStorageAdapter } from "../storage.ts";
 
 /** The global flags as a subcommand sees them. */
 export const flagsOf = (cmd: Command): Flags => cmd.optsWithGlobals<Flags>();
+
+/** The home and the profile a command acts on, found without fetching the profile's document. */
+export function profileTarget(cmd: Command) {
+	const flags = flagsOf(cmd);
+	const home = flags.home ?? defaultHome();
+	return { home, profile: profileOf(home, flags.profile), flags };
+}
 
 /** Boots the runtime for `cmd`, runs `run`, and closes the runtime whatever `run` does. */
 export async function withRuntime<T>(

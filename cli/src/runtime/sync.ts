@@ -91,6 +91,9 @@ export async function openSync(rt: Runtime): Promise<SyncHandle> {
 			wallet: rt.wallet,
 			tokenAddress: token.address,
 			accountAddress,
+			// Verifies a transfer's paylink lane against the escrow its keys derive. Without it the
+			// lane is dropped, and a link claimed on another device reads as a plain receive.
+			contractService: rt.contractService,
 		}),
 		transactionStore: transfers,
 		operations,

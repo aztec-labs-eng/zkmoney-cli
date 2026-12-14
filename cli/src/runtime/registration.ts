@@ -822,7 +822,11 @@ export type RegistrationPublisher = (
 	record: PendingRegistrationRecord,
 ) => Promise<boolean>;
 
-/** How long a failed broadcast holds the next attempt off, by how many failed in a row. */
+/**
+ * How long a failed broadcast holds the next attempt off, by how many failed in a row. It mirrors
+ * `RETRY_BACKOFF_MS` in front-core's engine/deposits/sipaDepositTransition.ts, which front-core
+ * does not export.
+ */
 const BROADCAST_BACKOFF_MS = [30_000, 60_000, 2 * 60_000, 5 * 60_000];
 const broadcastBackoff = (failures: number): number =>
 	BROADCAST_BACKOFF_MS[Math.min(failures, BROADCAST_BACKOFF_MS.length) - 1] ??
@@ -890,8 +894,12 @@ export function registrationPublisher(
 				);
 				dueAt = Date.now() + rebuilt.ms;
 				return undefined;
-			default:
+			case "spent":
 				return undefined;
+			default: {
+				const unhandled: never = rebuilt;
+				return unhandled;
+			}
 		}
 	};
 	return async (record) => {

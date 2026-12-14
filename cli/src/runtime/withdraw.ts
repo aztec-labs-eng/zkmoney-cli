@@ -540,7 +540,7 @@ async function burnWithdrawal(
 	onStage: (stage: WithdrawStage) => void,
 ): Promise<WithdrawalHandle> {
 	const { recipient, amount, quote, proverTip } = plan;
-	const tokenService = await rt.tokenService();
+	const tokenService = await rt.signingTokenService();
 	const token = await tokenService.fetchTokenInformation();
 	const { unlocked, account } = await rt.account();
 	const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);

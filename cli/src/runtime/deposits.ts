@@ -72,7 +72,6 @@ import {
 	sipaRows,
 	sipaSweepRoutes,
 } from "../frontCore.ts";
-import { isLoggingEnabled, setLoggingEnabled } from "../logging.ts";
 import { errorMessage, fail, note } from "../output.ts";
 import type { Runtime } from "./boot.ts";
 import { chainScans } from "./chain.ts";
@@ -615,18 +614,6 @@ export async function createDeposit(
 	};
 }
 
-/** Front-core's routine logs go to stdout; the sync runs silent unless ZKMONEY_DEBUG is set. */
-async function quietly<T>(run: () => Promise<T>): Promise<T> {
-	if (process.env.ZKMONEY_DEBUG) return run();
-	const was = isLoggingEnabled();
-	setLoggingEnabled(false);
-	try {
-		return await run();
-	} finally {
-		setLoggingEnabled(was);
-	}
-}
-
 const TX_AMOUNT_CAP_ABI = parseAbi([
 	"function TX_AMOUNT_CAP() view returns (uint256)",
 ]);
@@ -653,59 +640,57 @@ export async function syncDeposits(
 		sipaNullifierHidingKey(keys.account),
 	]);
 	const caps = new Map<string, Promise<bigint>>();
-	return quietly(async () => {
-		const scan = await scanSipaDeposits({
-			now: () => Date.now(),
-			publicClient: rt.l1,
-			wallet: rt.wallet,
-			node: rt.node,
-			masterNullifierHidingKey,
-			discover: true,
-			store,
-			db: rt.storage.db(),
-			tuple: rt.tuple,
-			recipient,
-			stealthPublicKey: deriveStealthKey(keys.secretKey).publicKey,
-			recoveryAccount,
-			rows,
-			txAmountCap: (row) => {
-				let cap = caps.get(row.portal.toLowerCase());
-				if (!cap) {
-					cap = rt.l1.readContract({
-						address: row.portal,
-						abi: TX_AMOUNT_CAP_ABI,
-						functionName: "TX_AMOUNT_CAP",
-					});
-					caps.set(row.portal.toLowerCase(), cap);
-				}
-				return cap;
-			},
-			l1ChainId: rt.config.l1ChainId,
-			networkId: networkIdOf(rt),
-			// A registration address is priced by its signed schedule, which this rail does not hold; its
-			// phase is held for a pass that can price it.
-			registrationScheduleFor: () => null,
-			historyStartBlock: async (head) =>
-				(await deploymentScanRange(rt.l1, rt.tuple, head)).fromBlock,
-		});
-		const pinnedL2Token = field(rt.tuple, "l2Token").toLowerCase();
-		const claim = await claimSipaDeposits({
-			now: () => Date.now(),
-			store,
-			node: rt.node as never,
-			wallet: rt.wallet,
-			recipient,
-			tuple: rt.tuple,
-			rows,
-			tokenServiceFor: async (l2Token) => {
-				if (l2Token.toLowerCase() !== pinnedL2Token)
-					throw new Error(`no token service for retired token ${l2Token}`);
-				return tokenService;
-			},
-			refreshBalance: opts.refreshBalance,
-		});
-		return { scan, claim, failed: scan.failed + claim.failed };
+	const scan = await scanSipaDeposits({
+		now: () => Date.now(),
+		publicClient: rt.l1,
+		wallet: rt.wallet,
+		node: rt.node,
+		masterNullifierHidingKey,
+		discover: true,
+		store,
+		db: rt.storage.db(),
+		tuple: rt.tuple,
+		recipient,
+		stealthPublicKey: deriveStealthKey(keys.secretKey).publicKey,
+		recoveryAccount,
+		rows,
+		txAmountCap: (row) => {
+			let cap = caps.get(row.portal.toLowerCase());
+			if (!cap) {
+				cap = rt.l1.readContract({
+					address: row.portal,
+					abi: TX_AMOUNT_CAP_ABI,
+					functionName: "TX_AMOUNT_CAP",
+				});
+				caps.set(row.portal.toLowerCase(), cap);
+			}
+			return cap;
+		},
+		l1ChainId: rt.config.l1ChainId,
+		networkId: networkIdOf(rt),
+		// A registration address is priced by its signed schedule, which this rail does not hold; its
+		// phase is held for a pass that can price it.
+		registrationScheduleFor: () => null,
+		historyStartBlock: async (head) =>
+			(await deploymentScanRange(rt.l1, rt.tuple, head)).fromBlock,
 	});
+	const pinnedL2Token = field(rt.tuple, "l2Token").toLowerCase();
+	const claim = await claimSipaDeposits({
+		now: () => Date.now(),
+		store,
+		node: rt.node as never,
+		wallet: rt.wallet,
+		recipient,
+		tuple: rt.tuple,
+		rows,
+		tokenServiceFor: async (l2Token) => {
+			if (l2Token.toLowerCase() !== pinnedL2Token)
+				throw new Error(`no token service for retired token ${l2Token}`);
+			return tokenService;
+		},
+		refreshBalance: opts.refreshBalance,
+	});
+	return { scan, claim, failed: scan.failed + claim.failed };
 }
 
 /** A deposit record with what the chain says about it now. */

@@ -28,7 +28,6 @@ import {
 	fetchCctpMessages,
 } from "@obsidion/app-client/withdraw_escrows/cctp_api.js";
 import {
-	buildCctpBridgeOnWithdraw,
 	CCTP_FORWARDING_EVM_DOMAINS,
 	type CctpBridgeDestination,
 	cctpEvmDestination,
@@ -926,7 +925,7 @@ interface BridgePlan {
 	recipient: WithdrawRecipient;
 	amount: ParsedAmount;
 	quote: BridgeQuote;
-	/** The Across route the burn's memo names. */
+	/** The Across route the escrow commits to and the burn's memo names. */
 	across: AcrossBridgeRoute;
 	proverTip: bigint;
 	/** What the withdrawal executor takes. */
@@ -934,12 +933,12 @@ interface BridgePlan {
 }
 
 /**
- * The escrow a plan burns into: its address, the args it commits to and the L1 run the burn
+ * The Across escrow a plan burns into: its address, the args it commits to and the L1 run the burn
  * broadcasts. A factory with another args layout could never deploy it and the burned DAI would be
  * lost, so the factory is asked to predict the same address first.
  */
 async function buildEscrow(rt: Runtime, plan: BridgePlan, nonce: Hex) {
-	const { recipient, amount, quote, proverTip } = plan;
+	const { recipient, amount, quote, across, proverTip } = plan;
 	const { unlocked, account } = await rt.account();
 	const broadcaster = tuplePortal(rt.tuple, "l2Broadcaster");
 	const escrow = {
@@ -966,32 +965,21 @@ async function buildEscrow(rt: Runtime, plan: BridgePlan, nonce: Hex) {
 		recoverySalt: deriveSwapEscrowRecoverySalt(unlocked.masterSecret, nonce),
 		recipient: EthAddress.fromString(recipient.address),
 	};
-	const factory = EthAddress.fromString(quote.factory);
-	const built = quote.across
-		? buildAcrossBridgeOnWithdraw({
-				...escrow,
-				acrossBridgeEscrowFactory: factory,
-				route: quote.across,
-				acrossFee: quote.bridgeFee,
-			})
-		: buildCctpBridgeOnWithdraw({
-				...escrow,
-				cctpBridgeEscrowFactory: factory,
-				destination: quote.cctp ?? fail("the quote names no bridge"),
-				minFinalityThreshold: CCTP_FINALITY,
-				maxFee: quote.bridgeFee,
-			});
+	const built = buildAcrossBridgeOnWithdraw({
+		...escrow,
+		acrossBridgeEscrowFactory: EthAddress.fromString(quote.factory),
+		route: across,
+		acrossFee: quote.bridgeFee,
+	});
 	if (built.operation.kind !== "withdraw")
 		fail("the bridge escrow built no withdrawal");
-	const predicted = await ESCROWS[quote.route.bridge].predictOnChain(
+	const predicted = await ESCROWS.across.predictOnChain(
 		rt,
 		quote.factory,
 		built.escrowArgs,
 	);
 	if (!sameAddress(predicted, built.escrow.toString()))
-		fail(
-			`the ${BRIDGE_NAMES[quote.route.bridge]} escrow factory predicts another escrow`,
-		);
+		fail(`the ${BRIDGE_NAMES.across} escrow factory predicts another escrow`);
 	return {
 		address: built.escrow,
 		args: built.escrowArgs,
@@ -1007,7 +995,7 @@ async function burnIntoEscrow(
 	onStage: (stage: WithdrawStage) => void,
 ): Promise<BridgeTransfer> {
 	const { recipient, amount, quote, proverTip, withdrawalFee: fee } = plan;
-	const tokenService = await rt.tokenService();
+	const tokenService = await rt.signingTokenService();
 	const token = await tokenService.fetchTokenInformation();
 	const { unlocked, account } = await rt.account();
 	const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);

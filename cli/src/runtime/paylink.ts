@@ -25,6 +25,7 @@ import {
 	UnknownRailError,
 } from "@obsidion/sdk";
 import { formatUnits } from "viem";
+import type { CliConfig } from "../config.ts";
 import {
 	allowanceCovers,
 	canCancelAt,
@@ -50,13 +51,17 @@ import {
 	type ParsedAmount,
 	parseSendAmount,
 	refuseInterrupted,
+	requireBalance,
 	sponsorOrFail,
 } from "./send.ts";
 import { claimSponsorRail, noteSubscribed, RAIL_VOUCHER } from "./sponsor.ts";
 import { stores } from "./stores.ts";
-import { type Submission, trackSubmission } from "./submission.ts";
+import {
+	operationFailure,
+	settleOperation,
+	trackSubmission,
+} from "./submission.ts";
 import { networkIdOf } from "./sync.ts";
-import { requireTeeSigner } from "./tee.ts";
 
 export const PAYLINK_KIND = "paylink";
 /** How long a link stays claimable when the creator picks no expiry. */
@@ -73,26 +78,19 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
 
 export type PaylinkStage = "building" | "proving" | "submitting";
 
-const MAINNET_ORIGIN = "https://wallet.zk.money";
-/** Each deployment's web wallet, by the profile's directory. */
-const WALLET_ORIGINS: Record<string, string> = {
-	mainnet: MAINNET_ORIGIN,
-	staging: "https://wallet.staging.zk.money",
-	dev: "https://wallet.dev.zk.money",
-	sandbox: "http://localhost:5173",
-};
+/** The part of the config a link's URL needs. */
+type LinkConfig = Pick<CliConfig, "walletUrl">;
 
-/** The web wallet a link opens in; the CLI claims links from any origin. */
-export function walletOrigin(dir: string, env = process.env): string {
-	return (
-		env.ZKMONEY_WALLET_URL?.replace(/\/$/, "") ??
-		WALLET_ORIGINS[dir] ??
-		MAINNET_ORIGIN
-	);
+/**
+ * The web wallet a link opens in: the deployment's, or ZKMONEY_WALLET_URL in its place. The CLI
+ * claims links from any origin.
+ */
+export function walletOrigin(config: LinkConfig, env = process.env): string {
+	return (env.ZKMONEY_WALLET_URL || config.walletUrl).replace(/\/$/, "");
 }
 
-export const linkUrl = (dir: string, fragment: string) =>
-	`${walletOrigin(dir)}/link#${fragment}`;
+export const linkUrl = (config: LinkConfig, fragment: string) =>
+	`${walletOrigin(config)}/link#${fragment}`;
 
 /** A pasted link, from any host, or a bare fragment. */
 export function parseLink(text: string): {
@@ -128,9 +126,9 @@ async function paylinkService(rt: Runtime): Promise<PaylinkService> {
 	return new PaylinkService(
 		rt.wallet,
 		account,
-		await rt.tokenService(),
+		await rt.signingTokenService(),
 		rt.contractService,
-		await requireTeeSigner(rt),
+		await rt.teeSigner(),
 	);
 }
 
@@ -219,25 +217,6 @@ async function beginPayout(
 		},
 	});
 }
-
-/** Past the submit boundary the operation stays sent for the chain; before it, it fails. */
-async function operationFailure(
-	rt: Runtime,
-	operationId: string,
-	submission: Pick<Submission, "survived">,
-): Promise<{ inFlight: string } | undefined> {
-	const inFlight = await submission.survived(rt.node);
-	if (inFlight) return { inFlight };
-	await stores(rt.storage)
-		.operations.apply(operationId, { type: "failed", at: Date.now() })
-		.catch(() => {});
-	return undefined;
-}
-
-const settle = (rt: Runtime, operationId: string, txHash: string) =>
-	stores(rt.storage)
-		.operations.apply(operationId, { type: "settled", at: Date.now(), txHash })
-		.catch(() => {});
 
 export interface PaylinkRecord {
 	fragment: string;
@@ -332,9 +311,9 @@ async function voucherFor(
 export const newPaylinkId = () =>
 	`link-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
-const linkOf = (dir: string, params: PaylinkParams) => {
+const linkOf = (config: LinkConfig, params: PaylinkParams) => {
 	const fragment = encodePaylinkInline(params);
-	return { fragment, url: linkUrl(dir, fragment) };
+	return { fragment, url: linkUrl(config, fragment) };
 };
 
 /** Writes a link's row over any earlier one for the same link. */
@@ -374,11 +353,10 @@ async function fundPaylink(
 	onStage: (stage: PaylinkStage) => void,
 ): Promise<PaylinkRecord> {
 	const { amount, memo } = plan;
-	const tokenService = await rt.tokenService();
+	const tokenService = await rt.signingTokenService();
 	const token = await tokenService.fetchTokenInformation();
 	const { unlocked, account } = await rt.account();
-	const balance = await tokenService.getBalance();
-	if (balance < amount.atomic) fail("the balance does not cover the link");
+	requireBalance(await tokenService.getBalance(), amount.atomic, token);
 	const svc = await paylinkService(rt);
 	const sponsor = await sponsorOrFail(rt, unlocked.file.identity?.tag);
 	const { rail: voucherRail, allowance } = await voucherFor(rt, plan.voucher);
@@ -450,7 +428,7 @@ async function fundPaylink(
 				onTxHash: submission.onTxHash,
 				// The link exists before the deposit proves: its row carries it from here.
 				onPrepared: async (prepared) => {
-					link = linkOf(rt.config.dir, prepared);
+					link = linkOf(rt.config, prepared);
 					await putLink(rt, {
 						...draft,
 						payToEmailSecret: prepared.secret.toString(),
@@ -463,13 +441,13 @@ async function fundPaylink(
 		);
 		if (sponsor.subscribe) noteSubscribed(account, sponsor);
 		onStage("submitting");
-		link = linkOf(rt.config.dir, params);
+		link = linkOf(rt.config, params);
 		const held = await linkOfOperation(rt, operationId);
 		if (held)
 			await paylinks
 				.apply(held.id, { type: "funded", paylink: link.url })
 				.catch(() => {});
-		await settle(rt, operationId, params.txHash);
+		await settleOperation(rt, operationId, params.txHash);
 		return { ...base, ...link, txHash: params.txHash, outcome: "mined" };
 	} catch (err) {
 		const failure = await operationFailure(rt, operationId, submission);
@@ -599,7 +577,7 @@ export async function viewPaylink(
 	]);
 	const view: PaylinkView = {
 		fragment,
-		url: record?.url ?? linkUrl(rt.config.dir, fragment),
+		url: record?.url ?? linkUrl(rt.config, fragment),
 		spent,
 		chainNow,
 		fundingTxHash: record?.txHash,
@@ -734,7 +712,7 @@ export async function claimPaylink(
 		});
 		if (sponsor.subscribe) noteSubscribed(account, sponsor);
 		onStage("submitting");
-		await settle(rt, operationId, txHash);
+		await settleOperation(rt, operationId, txHash);
 		const own = await creatorRowFor(
 			rt,
 			params,
@@ -841,7 +819,7 @@ export async function cancelPaylink(
 		});
 		if (sponsor.subscribe) noteSubscribed(account, sponsor);
 		onStage("submitting");
-		await settle(rt, operationId, txHash);
+		await settleOperation(rt, operationId, txHash);
 		await paylinks
 			.apply(row.id, {
 				type: "refunded",

@@ -26,7 +26,11 @@ import {
 	RegistrationPendingError,
 } from "./sponsor.ts";
 import { stores } from "./stores.ts";
-import { trackSubmission } from "./submission.ts";
+import {
+	operationFailure,
+	settleOperation,
+	trackSubmission,
+} from "./submission.ts";
 import { registryOpts } from "./sync.ts";
 
 export const PAYMENT_KIND = "payment";
@@ -227,7 +231,7 @@ async function submitPayment(
 	onStage: (stage: SendStage) => void,
 ): Promise<PaymentRecord> {
 	const { recipient, amount, draft } = payment;
-	const tokenService = await rt.tokenService();
+	const tokenService = await rt.signingTokenService();
 	const token = await tokenService.fetchTokenInformation();
 	const { unlocked, account } = await rt.account();
 	requireBalance(await tokenService.getBalance(), amount.atomic, token);
@@ -281,26 +285,21 @@ async function submitPayment(
 			},
 		);
 	} catch (err) {
-		// Past the submit boundary the operation stays sent for the chain to settle.
-		const inFlight = await submission.survived(rt.node);
-		if (inFlight)
-			return { ...draft, operationId, txHash: inFlight, outcome: "submitted" };
-		await operations
-			.apply(operationId, { type: "failed", at: Date.now() })
-			.catch(() => {});
+		const failure = await operationFailure(rt, operationId, submission);
+		if (failure)
+			return {
+				...draft,
+				operationId,
+				txHash: failure.inFlight,
+				outcome: "submitted",
+			};
 		throw err;
 	} finally {
 		await submission.stop();
 	}
 	if (sponsor.subscribe) noteSubscribed(account, sponsor);
 	onStage("submitting");
-	await operations
-		.apply(operationId, {
-			type: "settled",
-			at: Date.now(),
-			txHash: sent.txHash,
-		})
-		.catch(() => {});
+	await settleOperation(rt, operationId, sent.txHash);
 	return {
 		...draft,
 		operationId,

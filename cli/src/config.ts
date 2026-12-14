@@ -21,39 +21,52 @@ import {
 	resolveVersion,
 	toContractServiceConfig,
 } from "@obsidion/config-client";
+import { WEB_PASSKEY_RP_IDS } from "@obsidion/core/constants";
 import type {
 	ContractServiceConfig,
 	OxideEnvProfile,
 } from "@obsidion/core/types";
 import { z } from "zod";
+import { fail } from "./output.ts";
 
 /**
- * The profiles the CLI knows by name, the network each runs on, and with `dir` a directory of its own when it shares
- * its network with another profile or goes by another name. Staging is a second deployment on mainnet; dev is the
- * testnet one.
+ * The profiles the CLI knows by name: where each one's document is published, the network it runs
+ * on, and the passkey relying party of its web wallet. Staging is a second deployment on mainnet;
+ * dev is the testnet one. A profile's account, store and settings live under the home in a
+ * directory of the profile's name.
  */
 export const PROFILES: Record<
 	string,
-	{ url: string; network: string; dir?: string }
+	{ url: string; network: string; rpId: string }
 > = {
 	mainnet: {
 		url: "https://cdn.zk.money/profiles/v6/current.json",
 		network: "mainnet",
+		rpId: WEB_PASSKEY_RP_IDS.production,
 	},
 	staging: {
 		url: "https://cdn.staging.zk.money/profiles/v6/current.json",
 		network: "mainnet",
-		dir: "staging",
+		rpId: WEB_PASSKEY_RP_IDS.staging,
 	},
 	dev: {
 		url: "https://cdn.dev.zk.money/profiles/v6/current.json",
 		network: "testnet",
-		dir: "dev",
+		rpId: WEB_PASSKEY_RP_IDS.dev,
 	},
 	sandbox: {
 		url: "http://localhost:8083/profiles/sandbox.json",
 		network: "sandbox",
+		rpId: WEB_PASSKEY_RP_IDS.local,
 	},
+};
+
+/**
+ * Names that select no profile, each with the profiles that replace it and the L1 chain each of
+ * those runs on.
+ */
+const RETIRED_PROFILES: Record<string, Record<string, string>> = {
+	testnet: { dev: "Sepolia", staging: "mainnet" },
 };
 
 /** The settings a user may pin in the file. Anything unset falls through to the profile. */
@@ -159,23 +172,30 @@ export function writeSettingsFile(path: string, settings: Settings): void {
 	renameSync(tmp, path);
 }
 
-/** The profile in force: the flag, then ZKMONEY_PROFILE, then the home's settings file. */
-export function profileOf(home: string, flag?: string): string {
+/**
+ * The profile in force and where it is set: the flag, then ZKMONEY_PROFILE, then the home's
+ * settings file.
+ */
+function profileInForce(home: string, flag?: string): Resolved<string> {
 	return (
-		flag ??
-		process.env.ZKMONEY_PROFILE ??
-		readSettingsFile(settingsPath(home)).profile ??
-		"mainnet"
+		pick("profile", flag, readSettingsFile(settingsPath(home))) ?? {
+			value: "mainnet",
+			source: "default",
+		}
 	);
 }
+
+/** The name of the profile in force. */
+export const profileOf = (home: string, flag?: string): string =>
+	profileInForce(home, flag).value;
 
 /** The network a profile runs on. */
 export const networkOf = (profile: string) =>
 	PROFILES[profile]?.network ?? profile;
 
-/** The directory under the home holding a profile's account, store and settings. */
-export const dirOf = (profile: string) =>
-	PROFILES[profile]?.dir ?? networkOf(profile);
+/** The relying party of a profile's web wallet, so a security-key account is shared with it. */
+export const rpIdOf = (profile: string): string =>
+	PROFILES[profile]?.rpId ?? WEB_PASSKEY_RP_IDS.local;
 
 /** A profile directory's settings over the home's, which apply to every profile. */
 export function readSettings(home: string, dir: string): Settings {
@@ -240,7 +260,7 @@ export interface Flags {
 export interface CliConfig {
 	home: string;
 	network: string;
-	/** Where under `home` this profile's account and settings live. */
+	/** Where under `home` this profile's account and settings live: the profile's name. */
 	dir: string;
 	/** The rollup the profile is scoped to; another rollup derives other addresses for the same keys. */
 	rollupVersion: string;
@@ -256,6 +276,8 @@ export interface CliConfig {
 	l1RpcUrl: Resolved<string>;
 	l1ChainId: number;
 	accountServiceUrl: Resolved<string | undefined>;
+	/** The deployment's web wallet, where its payment links open. */
+	walletUrl: string;
 	snapshot: ContractServiceConfig;
 	oxide: OxideEnvProfile;
 	claimFpcAddress: Resolved<string | undefined>;
@@ -280,6 +302,39 @@ function pick(
 	return undefined;
 }
 
+/** `text` as one word of a shell command. */
+const shellWord = (text: string): string =>
+	/^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, "'\\''")}'`;
+
+/**
+ * Refuses the profile `flags` select when its name is retired, saying which profiles replace it and
+ * how to name one where the retired name is set. A retired name with a `profileUrl` of its own is a
+ * custom profile and passes.
+ */
+export function refuseRetired(flags: Flags): void {
+	const home = flags.home ?? defaultHome();
+	const { value: profile, source } = profileInForce(home, flags.profile);
+	const replacements = RETIRED_PROFILES[profile];
+	if (!replacements) return;
+	if (pick("profileUrl", flags.profileUrl, readSettings(home, profile))) return;
+	const choices = (prefix: string) =>
+		Object.entries(replacements)
+			.map(([name, chain]) => `\`${prefix}${name}\` (${chain})`)
+			.join(" or ");
+	// The command repeats a home that --home named, or it would act on the default home.
+	const zkmoney = flags.home
+		? `zkmoney --home ${shellWord(flags.home)}`
+		: "zkmoney";
+	const change: Partial<Record<Source, string>> = {
+		flag: `pass ${choices("--profile ")}`,
+		env: `set ${ENV_BY_KEY.profile} to ${choices("")}`,
+	};
+	fail(
+		`the "${profile}" profile is retired`,
+		`${change[source] ?? `run ${choices(`${zkmoney} config set profile `)}`}; the files under ${join(home, profile)} stay where they are`,
+	);
+}
+
 /**
  * Resolve everything a command needs. The profile is fetched once per call; commands that only
  * touch local state (`config`, `account show`) use `readSettings` directly and never fetch.
@@ -290,8 +345,9 @@ export async function loadConfig(
 ): Promise<CliConfig> {
 	const home = flags.home ?? defaultHome();
 	const profileName = profileOf(home, flags.profile);
+	refuseRetired(flags);
 	const network = networkOf(profileName);
-	const dir = dirOf(profileName);
+	const dir = profileName;
 	const settings = readSettings(home, dir);
 	const profileUrl =
 		pick("profileUrl", flags.profileUrl, settings) ??
@@ -353,6 +409,7 @@ export async function loadConfig(
 		l1RpcUrl,
 		l1ChainId: profile.shared.l1ChainId,
 		accountServiceUrl,
+		walletUrl: version.paylinkDomain,
 		snapshot,
 		oxide: version.oxide,
 		claimFpcAddress,
