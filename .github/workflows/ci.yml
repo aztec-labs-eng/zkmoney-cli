@@ -1,7 +1,7 @@
 name: CI
 
-# Builds the CLI the way a release does: zkmoney-public at scripts/setup.sh's pinned commit, its contracts compiled,
-# the CLI joined to its workspace. Then typecheck and the unit tests.
+# Builds the CLI the way a release does: the zkmoney wallet at scripts/setup.sh's pinned commit, its contracts compiled,
+# the CLI joined to its workspace. Then lint, typecheck and the unit tests.
 
 on:
   pull_request:
@@ -59,8 +59,12 @@ jobs:
             echo "$HOME/.aztec/current/internal-bin"
           } >> "$GITHUB_PATH"
 
-      - name: Build zkmoney-public at the pinned commit
+      - name: Build the wallet at the pinned commit
         run: sh scripts/setup.sh
+
+      - name: Lint
+        working-directory: cli
+        run: pnpm lint
 
       - name: Typecheck
         working-directory: cli

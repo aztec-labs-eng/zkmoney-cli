@@ -1,0 +1,28 @@
+{
+	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true,
+		"root": ".."
+	},
+	"files": { "includes": ["**", "!**/*.md"] },
+	"linter": {
+		"rules": {
+			"preset": "recommended",
+			"complexity": {
+				"noExcessiveCognitiveComplexity": {
+					"level": "error",
+					"options": { "maxAllowedComplexity": 20 }
+				},
+				"noExcessiveLinesPerFunction": {
+					"level": "error",
+					"options": { "maxLines": 100 }
+				}
+			},
+			"nursery": { "noFloatingPromises": "error" },
+			"style": { "noParameterAssign": "error" },
+			"suspicious": { "noSkippedTests": "error", "noFocusedTests": "error" }
+		}
+	}
+}
